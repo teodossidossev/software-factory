@@ -26,7 +26,7 @@ import { hasContinuationFix } from './continuation-effects.js';
 import { judgedByGate } from './settled-round-evidence.js';
 import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
 import { requestHold } from './workflow-decisions.js';
-import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { restoreLegacyRound, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { publishHold, roundHold } from './agent-holds.js';
 import { type AgentHold, type AgentLauncherOption, agentLaunchFor } from './workflow-agent-launch.js';
 import { stockLaunch } from './workflow-stock-launch.js';
@@ -53,7 +53,6 @@ import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
 import { OwnStep, type OwnStepPorts } from './own-step.js';
 import { markedGroups } from './prompts.js';
-import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { reviewAttemptInput } from './review-attempt-input.js';
 import { denialScope, reviewRedactor, sessionDenials } from './review-denials.js';
@@ -121,7 +120,6 @@ export class ReviewsPart {
   readonly #peers: ReviewsPeers;
   readonly #lastReview: LastReviewStep;
   readonly #ownStep: OwnStep;
-  readonly quickFix: QuickFixStep;
   readonly #roundDeps: RoundDeps;
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: ReviewsSettings, stop: StopPort, peers: ReviewsPeers) {
@@ -141,10 +139,6 @@ export class ReviewsPart {
       jobs: store.jobs, config: settings.config, withinDelta: (job, record) => withinDelta(job, record, this.#deltaReads(job)),
       deltaReads: (job) => this.#deltaReads(job), unaccepted: (job, accepted) => this.unaccepted(job, accepted),
     };
-    this.quickFix = new QuickFixStep({
-      store, settings, mayTouch: (job) => this.#mayTouch(job),
-      prepare: (job, accepted) => this.applying(job, async () => void (await peers.mr.prepareMr(job, accepted))),
-    });
   }
 
   // Use the job's image copies and alt text from the same Task text the agent reads.
@@ -154,7 +148,6 @@ export class ReviewsPart {
 
   // Hold the operation lock. Resume a saved Fix before considering a new round or its limits.
   // What the marked rules found goes back after the own steps and before the reviewers and their budget.
-  // A quick fix can proceed to MR preparation even with reviews off.
   // Resolve the gate level before checking its token budget.
   // An answer is that of a person at a workspace's own step, before or after Implement.
   async startReview(job: Job, answer?: StepAnswer): Promise<void> {
@@ -170,10 +163,7 @@ export class ReviewsPart {
     if ((await this.#peers.turns.resumeFix?.(job)) === true) {
       return;
     }
-    if (job.quick_fix !== undefined) {
-      return this.quickFix.decide(job);
-    }
-    if (!config.review || (await this.#ownStep.start(job, answer)) || (await this.#returnedEarly(job))) {
+    if (!(await this.#restored(job)) || !config.review || (await this.#ownStep.start(job, answer)) || (await this.#returnedEarly(job))) {
       return;
     }
     const { workspace, ticket, iteration } = job;
@@ -200,6 +190,17 @@ export class ReviewsPart {
     this.#sessions.reviews.set(key, running);
     // Run sessions outside the operation lock so reviewers can take it to save their results.
     await journaledLaunch(job, 'review', iteration, null, () => void this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error)));
+  }
+
+  // A Retry can come here without a pickup that restored the round of an earlier release. A failure
+  // stops the job, so the reviews do not start behind it.
+  async #restored(job: Job): Promise<boolean> {
+    let restored = job.quick_fix === undefined;
+    await (restored ? undefined : this.applying(job, async () => {
+      await restoreLegacyRound(this.#holdPorts, job, await validateRecovery(this.#holdPorts, job));
+      restored = true;
+    }));
+    return restored;
   }
 
   // A failure stops the job, so the reviews do not start behind it.
@@ -561,7 +562,7 @@ export class ReviewsPart {
   async unaccepted(job: Job, accepted: string[]): Promise<ReviewItem[]> {
     const byUser = await this.#markedAcceptedByUser(job);
     const files = job.iteration === 0 ? undefined : await judgedChange(job.iteration, this.#deltaReads(job).meta);
-    return [...unacceptedItems(files ?? [], [...accepted, ...byUser, ...(job.quick_fix?.accepted ?? [])], await acceptedBefore(job.iteration, (n) => eachRecord(() => this.#store.jobs.readReview(job.workspace, job.ticket, n), () => this.#store.jobs.readGate(job.workspace, job.ticket, n)))), ...ruleItems(job.iteration === 0 ? undefined : await this.#deltaReads(job).meta(job.iteration).then((meta) => meta?.rule_checks, (error: unknown) => void console.error(error)), (files ?? []).map((file) => file.path), await this.#store.jobs.readLedger(job.workspace, job.ticket))];
+    return [...unacceptedItems(files ?? [], [...accepted, ...byUser], await acceptedBefore(job.iteration, (n) => eachRecord(() => this.#store.jobs.readReview(job.workspace, job.ticket, n), () => this.#store.jobs.readGate(job.workspace, job.ticket, n)))), ...ruleItems(job.iteration === 0 ? undefined : await this.#deltaReads(job).meta(job.iteration).then((meta) => meta?.rule_checks, (error: unknown) => void console.error(error)), (files ?? []).map((file) => file.path), await this.#store.jobs.readLedger(job.workspace, job.ticket))];
   }
 
   // Record a skipped delta under the operation lock, only for the same run. held means

@@ -9,7 +9,7 @@ import { type Job, type JobState, now } from '../jobs.js';
 import { ownedImplementerSession } from '../agent-scratch.js';
 import { handedSays, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
-import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { activeAttempts, freshAttempt, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { BudgetRefusal, budgetOf } from '../workflow-checkpoint-budget.js';
 import { budgetStopNow, publishBudgetNotes, publishBudgetStop, publishBudgetWarning, refuseOverBudget, replayBudgetNotes } from './workflow-budget.js';
 import { settleActive } from './workflow-sessions.js';
@@ -23,6 +23,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import { isAncestor } from '../worktree.js';
 import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
+import { REVIEW_ROUND_GROUP } from '../workflow-review-input.js';
 import { CAP_LIMITS, type CapSetting, factoryLimit, isGroup } from '../workflow-schema.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { type CommandSite, movePart, refuseLostSay, routeCommand, settleAnsweredSay } from './workflow-command.js';
@@ -44,6 +45,7 @@ import { resumeSettlements } from './workflow-settlement-handoff.js';
 import { atHeldReview, heldReviewReplay, pickUpReview, settledOrRenewed } from './workflow-design-proof.js';
 import type { HeldCommand } from './agent-holds.js';
 import { awaitsEntry, checkStepRequest } from './workflow-step-control.js';
+import { reviewFacts } from './workflow-gate-reads.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -273,6 +275,7 @@ export class WorkflowRecovery implements WorkflowSide {
       await enterReview(this.#ports, job); // Commit published the review before entering its round.
       return;
     }
+    recovery = { ...recovery, checkpoint: await restoreLegacyRound(this.#ports, job, recovery) };
     const now = Date.now();
     // Resume only the job's session when this run's scratch also owns it.
     const owned = await ownedImplementerSession(this.#store.jobs.dir(job.workspace, job.ticket), job);
@@ -622,6 +625,63 @@ async function openJoin({ snapshot, store }: Pick<Recovery, 'snapshot' | 'store'
     return;
   }
   await store.beginJoin(planParallel(workflow, { ...positionOf(checkpoint), attempt }, contextOf(checkpoint, at, budgetOf(snapshot))), new Date(at).toISOString(), (childId) => usageKeysOf(workflow, childId));
+}
+
+// Hold the operation lock. An earlier release passed a small change on without its reviews: it saved
+// review facts that ask for no reviewer and opened the round without one. Call this before such a round is
+// planned, dispatched or settled. It saves the facts that apply to the job and gives the open round its
+// missing reviewers; children that are there and their results stay. A round that was passed without a
+// reviewer opens again while the job still waits for its review, because no preparation has begun.
+// One write, so a cut leaves the round as it was or whole. Each reviewer's launch checks the budget.
+// A job in preparation goes on where it stands.
+export async function restoreLegacyRound(ports: WorkflowPorts, job: Job, { snapshot, store, checkpoint }: Recovery): Promise<WorkflowCheckpointV1 | undefined> {
+  const phase = job.paused?.from ?? job.state;
+  if (job.quick_fix === undefined || checkpoint === undefined || (phase !== 'working' && phase !== 'awaiting_review')) {
+    return checkpoint;
+  }
+  const { workflow } = snapshot.payload;
+  const facts: Record<string, boolean> = reviewFacts(ports.settings.config, job);
+  const stale = Object.entries(facts).some(([fact, value]) => checkpoint.context.facts[fact] !== value);
+  const { position, attempts, joins = {} } = checkpoint;
+  const nodes = place(workflow.flow);
+  const entry = (stepId: string): number => nodes.find(({ node }) => node.id === stepId)?.entry ?? -1;
+  // Attempt IDs sort by time, so the last round is the one that the cursor left.
+  const passed = phase === 'awaiting_review' && !isDeliveryStep(workflow, position.stepId) && entry(position.stepId) > entry(REVIEW_ROUND_GROUP);
+  const round = position.stepId === REVIEW_ROUND_GROUP ? position.attempt : passed ? Object.keys(attempts).filter((id) => attempts[id]!.stepId === REVIEW_ROUND_GROUP).sort().at(-1) ?? null : null;
+  const join = round === null ? undefined : joins[round];
+  const reopens = stale && join?.plan.childIds.length === 0 && attempts[round!]?.disposition === 'completed';
+  if (round === null || join === undefined || !(reopens || attempts[round]?.disposition === 'active')) {
+    return stale ? store.amend((next) => (Object.assign(next.context.facts, facts), true)) : checkpoint;
+  }
+  const startedAt = now();
+  const context = contextOf(checkpoint, Date.parse(startedAt), budgetOf(snapshot));
+  const planned = planParallel(workflow, { ...positionOf(checkpoint), stepId: REVIEW_ROUND_GROUP, attempt: round }, { ...context, facts: { ...context.facts, ...facts } }).childIds;
+  const missing = planned.filter((childId) => join.childAttempts[childId] === undefined);
+  if (!stale && missing.length === 0) {
+    return checkpoint;
+  }
+  return store.amend((next) => {
+    const begin = (stepId: string): string => {
+      const id = freshAttempt(next, startedAt);
+      next.attempts[id] = { stepId, startedAt, usageKeys: usageKeysOf(workflow, stepId), disposition: 'active', artifacts: [] };
+      return id;
+    };
+    Object.assign(next.context.facts, facts);
+    let group = round;
+    if (reopens) {
+      for (const id of activeAttempts(next)) {
+        if (next.attempts[id]?.disposition === 'active') next.attempts[id].disposition = 'interrupted';
+      }
+      next.results = Object.fromEntries(Object.entries(next.results).filter(([, result]) => result.attempt < round));
+      next.decisions.pending = null;
+      group = begin(REVIEW_ROUND_GROUP);
+      next.position = { stepId: REVIEW_ROUND_GROUP, attempt: group };
+    }
+    const childAttempts = { ...join.childAttempts, ...Object.fromEntries(missing.map((childId) => [childId, begin(childId)])) };
+    const childIds = nodes.map(({ node }) => node.id).filter((childId) => childAttempts[childId] !== undefined);
+    next.joins = { ...next.joins, [group]: { plan: { groupId: REVIEW_ROUND_GROUP, groupAttempt: group, childIds }, childAttempts, completions: join.completions } };
+    return true;
+  });
 }
 
 // A turn publishes its iteration before job.json names it. After a cut in between, give the job what the

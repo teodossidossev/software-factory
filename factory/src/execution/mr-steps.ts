@@ -302,7 +302,7 @@ export class MrPart {
     }
   }
 
-  // Keep the published iteration and its quick-fix judgement even if the state write failed.
+  // Keep the published iteration even if the state write failed.
   // Block Retry here because Go on sends the published change through review first.
   async #reviewNotReached(published: Job, error: Error): Promise<void> {
     const read = await this.#store.jobs.read(published.workspace, published.ticket);

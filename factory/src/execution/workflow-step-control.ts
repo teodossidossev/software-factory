@@ -152,7 +152,7 @@ export async function unfinishedStop(stateDir: string, job: Job, error: unknown)
 export const STEP_CONTROLS = 'Use Pause, Resume, Retry, Answer or Abort while the workflow is at this step.';
 
 // These need an Implementer or a change. The kinds not listed here keep their own checks.
-const NEEDS_CHANGE: ReadonlySet<RunnerRequest['kind']> = new Set(['say', 'quick_fix', 'fix', 'clean', 'move', 'review', 'accept', 'settle', 'simplify']);
+const NEEDS_CHANGE: ReadonlySet<RunnerRequest['kind']> = new Set(['say', 'fix', 'clean', 'move', 'review', 'accept', 'settle', 'simplify']);
 
 // Asked before every other check, when a request comes in and again when the runner takes it.
 // True means that Retry runs the step at the cursor, or that this step takes the answer. False leaves

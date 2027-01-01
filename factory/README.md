@@ -1114,8 +1114,7 @@ files: sf abort <workspace> <ticket>, then sf restart <workspace> <ticket> --kee
   `none` (`ran: false`, `files` and `lines` `null`, reason `the job's workflow turns it off`;
   with `SF_GATE=off` too, no level is recorded).
   *Simplify:* no pass and no offer, whatever `SF_SIMPLIFY` says. *Hand-over:* the job stays in
-  `ready_for_human_review` with `handoff_off`; `sf handover` works, and a quick fix of a handed-over
-  job is handed over again. With the reviews on, a claim is refused (`invalid_content`) when the
+  `ready_for_human_review` with `handoff_off`; `sf handover` works. With the reviews on, a claim is refused (`invalid_content`) when the
   Task's `review:` names a review that the workflow turns off, and when the workflow turns the Claude
   review off and the gate is off too, by the workflow or by a setting, also with a last review;
   Preview and Save in Workflow settings refuse the second, and the page says what a review that is off
@@ -1586,7 +1585,7 @@ nothing, since the page still reads a record of plain strings without `in_progre
 nothing. Version 6 (SF-291): `job.json` may hold `stalled_fixes`, `least_open`, `gate_stalled`,
 `gate_budget_from` and `important`; its migration from 5 changes nothing. Version 7 (SF-264): a
 pin in `pins.json` may hold `url` (a pin of another page); its migration from 6 changes nothing.
-Version 10 (SF-313): `job.json` may hold `quick_fix` (a quick fix under way); its migration from 9
+Version 10 (SF-313): `job.json` may hold `quick_fix` (a record that decides nothing); its migration from 9
 changes nothing. Version 11 (SF-314): `job.json` may hold `clean`, `meta.json` `delta` and a stored
 review or gate item `outside_delta`; its migration from 10 changes nothing. Version 12 (SF-355):
 a `job.json` `handover` record may hold `comment_char`; its migration from 11 changes nothing,
@@ -3183,13 +3182,12 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
 - **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): A disabled
   step is skipped. Otherwise the recorded `steps.last_review.skills` list supplies the skills, even
   when empty. Without a list it uses the workspace's `last_review_skill`. When normal MR
-  preparation reaches a configured last review, it must pass before Commit. A quick fix judged
-  small skips it. The comments are advisory by default. A workflow with `last_review_comments`
+  preparation reaches a configured last review, it must pass before Commit. The comments are advisory by default. A workflow with `last_review_comments`
   can hold delivery until the comments are dismissed or chosen for a Fix.
   The review starts after the MR text passes its checks.
   record of the iteration that is older than this attempt of the step does not count, and while a run
   of the iteration is under way no second one starts. The Retry of `last_review_failed` removes the
-  failed record first; the move of a part runs a new one, and a quick fix runs none; and a run of an
+  failed record first; the move of a part runs a new one; and a run of an
   earlier iteration is cancelled when a newer iteration's run starts. A job keeps the list its claim
   recorded until a Restart; the workspace's entry, for the key, is read at each start.
   - The session: a fresh read-only Agent SDK `query()` in the job's worktree, as the Claude
@@ -3257,60 +3255,26 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   job's next turn in `working` takes it (after such a cut it can be told twice). "Go on." is refused
   in `working` (`invalid_state`: the agent is already working). In `awaiting_review` the factory
   refuses a message (`invalid_state`): wait until the reviews end.
-- **Quick fix** (SF-313, `src/quick-fix.ts`, `src/execution/quick-fix-step.ts`). Nothing starts one
-  any more. `sf say` asks for every change. What follows is how a quick fix that was asked for
-  before ends. A small fix to a change waiting for the user is one
-  Implementer turn, then MR preparation as after a clean round, without a review round.
-  - *The baseline* is the tree the user had: the hand-over's saved commit (`handover.saved`) on
-    `handed_over`, the prepared commit on `ready_for_human_review`; without one,
-    `quick_fix_unavailable` "The job has no prepared commit to measure a quick fix against. Use sf
-    say." Your checkout's edits count toward the bound: they are unreviewed too.
-  - *The record.* `job.json` gets `quick_fix: {from, tree, accepted}`: the state it came from, the
-    baseline's tree, and the paths of the last iteration's `meta.json` files with a mark (sensitive,
-    or outside the scope), which passed MR preparation's `sensitive_unacknowledged` check then;
-    all read from the job before Ask for changes, and written with the first change of the job that
-    takes the baseline away (`prepared_commit` cleared, or Ask for changes begun), so
-    a replay finds it. It is removed at the fallback, at the ready step (either outcome) and by any
-    `sf say`.
-  - *The turn* gets the message, then a note (`quickFixNote`, `src/prompts.ts`): only this change;
-    the bound and the paths that send it to the full loop; the lint, type check and unit tests of
-    the touched files, not the whole suite. The Stream and the user's messages show your words
-    alone. The turn publishes an iteration as any turn: no Fix section, `fixes` unchanged, no
-    count toward `SF_MAX_ITERATIONS`.
-  - *The decision* runs first in the review round's start for a job with `quick_fix` (the quick
-    fix's turn, a Tests Fix in the lane, an unreviewed change at the MR text turn and the runner's
-    pick-up all pass it), before `SF_REVIEW` (with `SF_REVIEW=off` a quick one goes on to MR
-    preparation, a full one waits in `awaiting_review`), not while the runner stops. The job
-    plans its round before that start, so each iteration is judged once, as it is published,
-    and a turn's judged iteration is in `job.json` before the round is planned, for a stop or a cut:
-    a small one's round is planned without a reviewer and passes at its gate. The change is
-    `git diff --numstat --no-renames` from the baseline to the new iteration's `commit_tree`. It is
-    quick with at most `SF_QUICK_FIX_MAX_LINES` added plus deleted lines (default 30) and at most
-    `SF_QUICK_FIX_MAX_FILES` files (default 2), the numbers frozen in the job's workflow
-    (`quick_fix_max_lines`, `quick_fix_max_files`) before those settings, and none of: a binary or
-    submodule entry; a path the gate level's path rules name (`pathRiskReasons`: sensitive, `may_touch`, security words, the
-    job's full paths, agents' files; the full and the sensitive paths of the job's frozen workflow,
-    else of `SF_GATE_FULL_PATHS` and `SF_SENSITIVE_PATHS`), applied to the change's paths only; a path the new
-    iteration marks outside the Task's scope; a change, a Task file or a frozen workflow that cannot
-    be read. Reasons: `size: 31 lines`, `size: 3 files`, `binary: <path>`, `submodule: <path>`, the gate level's
-    (`sensitive: package.json`), `scope: <path>`, `unknown: <message>`, and `review: the workflow has
-    review steps of its own` when the frozen workflow changes the stock review routes.
-  - *Quick:* the event, then MR preparation with `quick_fix.accepted` (also accepted by the
-    `sensitive_unacknowledged` check while the quick fix runs): the guard's scan, the test step,
-    the MR text turn, the commit-tree check, the rebase and the ready step. No Claude review, gate,
-    gate level record, simplification pass or last review. *Full:* the event with its reasons,
-    `quick_fix` removed, and the round runs as for any iteration.
-  - *The MR text turn* is given the job's MR text, to write back as it is but where the fix makes
-    it wrong.
-  - *The way back.* From `handed_over` the ready step hands over again whatever the workspace's
-    `handoff` and `handoff_sensitive` say (you had this change in your checkout; the fix added no
-    sensitive path); a refused hand-over is `ready_for_human_review` with `handoff_skipped`. From
-    `ready_for_human_review` it decides as for any job.
-  - *A stop inside the lane* (the test step, the guard, MR preparation) goes on only by `sf say`,
-    through the full loop: `sf accept` and `sf retry` need a clean review of the last iteration and
-    refuse as they do without one.
+- **Quick fix** (SF-313, SF-759, `src/quick-fix.ts`). An earlier release took a small fix to a change
+  waiting for the user to MR preparation without a review round. `sf say` asks for every change, and
+  every change takes the ordinary round. What that release recorded is read as follows.
+  - *A waiting request* of kind `quick_fix` is a message. It keeps its words, its place in the queue,
+    its ID and its bytes, and the rules of `sf say` apply at the job's state. One that had already
+    written its `quick_fix` event gets no second event, and its words are sent once.
+  - *The record* `quick_fix: {from, tree, accepted}` in `job.json` decides nothing: no review is left
+    out, no path is accepted and no hand-over is made for it. A message and the ready step remove it.
+  - *A round without a reviewer.* A job that works or waits for its review keeps its change and its
+    rounds and gets the ordinary review. When the runner picks the job up, on Resume and before the
+    reviews start, the factory saves the facts that apply and gives the round the reviewers it lacks
+    (`restoreLegacyRound`, `src/execution/workflow-dispatch-recovery.ts`); a reviewer that ended keeps
+    its result. A round that had passed without one opens again while the job waits for its review.
+    With `SF_REVIEW=off` the job waits in `awaiting_review` for the user.
+  - *After its reviews were left out.* A job in MR preparation or later goes on where it stands, with
+    the configured last review. An automatic landing refuses it, because the round has no clean
+    review. A paused or stopped job goes on by the rules of its stop.
   - *The event* `{type: "quick_fix", action: "asked" | "quick" | "full", from?, files?, lines?,
-    reasons?}`, shown by `sf watch` and in the Stream as `quick fix asked (from handed_over)`,
+    reasons?}` is not written any more. `sf watch` and the Stream show a recorded one as
+    `quick fix asked (from handed_over)`,
     `quick fix: 1 file, 3 lines since the hand-over; no review, on to MR preparation` and
     `quick fix goes through the full loop: size: 31 lines; sensitive: package.json`.
 - **The turn limit** (SF-069, `src/turn-limit.ts`). An Implementer turn that reaches `SF_MAX_TURNS`
@@ -3988,7 +3952,6 @@ any other is refused with `illegal_transition`.
 | `waiting_limit` | `aborted` | `abort` |
 | `ready_for_human_review` | `working` | `fix` |
 | `ready_for_human_review` | `working` | `say` |
-| `ready_for_human_review` | `working` | `quick_fix` |
 | `ready_for_human_review` | `needs_human` | `recover` |
 | `ready_for_human_review` | `needs_human` | `repair_handover` |
 | `ready_for_human_review` | `needs_human` | `hand_over` |
@@ -4001,7 +3964,6 @@ any other is refused with `illegal_transition`.
 | `ready_for_human_review` | `pushed` | `marked_done` |
 | `ready_for_human_review` | `aborted` | `abort` |
 | `handed_over` | `working` | `say` |
-| `handed_over` | `working` | `quick_fix` |
 | `handed_over` | `needs_human` | `recover` |
 | `handed_over` | `needs_human` | `repair_handover` |
 | `handed_over` | `needs_human` | `ask_for_changes` |
@@ -5735,7 +5697,7 @@ State layout under `${SF_STATE_DIR}`:
 ```
 sf.sock                                  # 0600, while sf serve runs; one JSON request/response per connection
 dashboard-token                          # 0600, the dashboard token of the last sf serve start
-jobs/<workspace>/<ticket>/job.json       # workspace, ticket, branch, base, base_commit, target_commit, worktree, prepared_commit, mr_attempts, mr_conflict_turn (the Retry veto: a published iteration that no reviewer has seen), state, iteration, fixes, gate_fixes, gate_tokens, stalled_fixes, least_open, gate_stalled and gate_budget_from (the limits' counts; absent means none), important (absent: not important), simplify_iteration (SF-055, absent until the simplification pass starts), quick_fix ({from, tree, accepted} while a quick fix runs, absent otherwise), session_id, created_at, updated_at, error, mr ({host, number, url, state, merge_commit?} or null)
+jobs/<workspace>/<ticket>/job.json       # workspace, ticket, branch, base, base_commit, target_commit, worktree, prepared_commit, mr_attempts, mr_conflict_turn (the Retry veto: a published iteration that no reviewer has seen), state, iteration, fixes, gate_fixes, gate_tokens, stalled_fixes, least_open, gate_stalled and gate_budget_from (the limits' counts; absent means none), important (absent: not important), simplify_iteration (SF-055, absent until the simplification pass starts), quick_fix (optional {from, tree, accepted}, left by an earlier release: it has no effect on review, path acceptance or hand-over, and new jobs write none), session_id, created_at, updated_at, error, mr ({host, number, url, state, merge_commit?} or null)
 jobs/<workspace>/<ticket>/events.jsonl   # {ts, iteration, message | prompt | state | type: "notify_failed" | "review" | "review_failed" | "review_message" | "gate_event" | "gate_overridden" | "gate_level" | "simplify" | "simplify_chosen" | "merge_request" | "mr_edited" | "quick_fix" | ...}; what sf watch reads
 jobs/<workspace>/<ticket>/iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json,last-review-choices.json,gate-schema.json,gate-output.json}
 jobs/<workspace>/<ticket>/ledger.json    # the findings ledger (SF-052): one entry per review item of a Fix section, from the first one on

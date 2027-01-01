@@ -157,7 +157,7 @@ async function inputsKept(jobs: JobStore, job: Job, verdicts: ReadonlyArray<{ ch
   const texts = (items: ReviewItem[]): string[] => items.map((item) => plain(itemFinding(item, '', scrub)));
   for (const { child, record: { items = [], accepted_sensitive: accepted = [] } } of verdicts) {
     const given = (user: string[], risks: readonly LedgerEntry[]): string[] =>
-      texts([...unacceptedItems(files, [...accepted, ...user, ...(job.quick_fix?.accepted ?? [])], before), ...ruleItems(checks, files.map(({ path }) => path), risks)]);
+      texts([...unacceptedItems(files, [...accepted, ...user], before), ...ruleItems(checks, files.map(({ path }) => path), risks)]);
     const own = child.findings.filter(({ source }) => source === 'factory').map(plain);
     const known = [...own, ...child.dropped.map(({ finding }) => plain(finding))];
     const all = given([], []);

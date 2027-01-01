@@ -73,19 +73,14 @@ export class MrTextStep {
   }
 
   // Prefer the job's target commit because tests may have updated it after the turn was prepared.
-  // For a quick fix, null tells the writer to start over because the saved text could not be read.
   async #prompt(job: Job, turn: MrTurn): Promise<string> {
-    const mrText = job.quick_fix === undefined ? undefined : await this.#ports.store.jobs.readMrText(job.workspace, job.ticket).catch((error: unknown) => {
-      console.error(error);
-      return null;
-    });
     const checks = await this.#checks(job).catch((error: unknown) => {
       console.error(`${keyOf(job)}: the records of the checks cannot be read, so the prompt for the MR text does not name them:`, error);
       return [];
     });
     return mrPrompt({
       ticket: job.ticket, branch: job.branch, targetRef: turn.targetRef, targetCommit: job.target_commit ?? turn.targetCommit, attempt: turn.attempt,
-      previousError: turn.previousError, handbook: this.#ports.settings.handbook, mrText, form: await mrForm(this.#ports, job), checks: checks.map((check) => check.line),
+      previousError: turn.previousError, handbook: this.#ports.settings.handbook, form: await mrForm(this.#ports, job), checks: checks.map((check) => check.line),
     });
   }
 

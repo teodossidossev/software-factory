@@ -96,8 +96,6 @@ export interface MrPromptInput {
   previousError?: string | undefined;
   // Send the Git rules as written, along with the default MR template if selected.
   handbook: string;
-  // Null means the quick fix's prior MR text could not be read.
-  mrText?: string | null | undefined;
   form?: MrForm;
   // Include factory checks even when the form has no Checks section.
   checks?: readonly string[];
@@ -142,10 +140,6 @@ export function mrPrompt(input: MrPromptInput): string {
   }
   lines.push(
     `Your only task in this turn: write the MR text to ${path}. Its first line is the title, which is also the commit header by the Git rules below; then a blank line; then the body by the MR template below.`,
-    ...(input.mrText === undefined ? [] : input.mrText === null ? ['The MR text of the change before the fix you just made could not be read: write it anew from the change.'] : [
-      'This is the MR text of the change before the fix you just made. Write it back as it is, changing only what the fix makes wrong in it:',
-      '<mr_text>', input.mrText.replace(/\n+$/, ''), '</mr_text>',
-    ]),
     `The factory commits, rebases and pushes, not you. It commits the reviewed change as one commit on this branch; the commit message is the whole MR text: the title as the header, then the body. Then it rebases that commit onto ${targetRef}.`,
     `${MR_READER_RULE}.`,
     ...(checks.length === 0 ? [] : ['The factory ran these checks on this change and records them itself. Do not write about them, and do not name them as not checked:', ...checks]),

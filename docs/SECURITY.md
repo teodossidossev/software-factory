@@ -320,15 +320,6 @@ refused), and the factory's test command passed in a sandbox without network on 
   unreadable stop the delivery; a job stopped so takes only Restart or Abort. The Task file as it is
   now never says that no proof is needed. The proof lies in the factory's state folder, which the agents' sandbox hides;
   it guards against a skipped or outdated review, not against someone who can write that folder.
-- **A quick fix is committed unreviewed only when it is small and away from sensitive paths.**
-  `sf quickfix` on a job ready for review or handed over runs one turn, then MR preparation with no
-  review round, only while the change since the tree you had (your checkout's edits included) has
-  at most `SF_QUICK_FIX_MAX_LINES` added plus deleted lines (30) in at most
-  `SF_QUICK_FIX_MAX_FILES` files (2), no binary or submodule entry, no path the gate level's path
-  rules name (sensitive paths, the Task's `may_touch`, security words, `SF_GATE_FULL_PATHS`,
-  agents' instructions files) and no path outside the Task's scope, and can be read. Otherwise the
-  job goes through the full review loop by itself and says why. The guard's scan, the test step
-  and the commit-tree check still run on every quick fix.
 - **A follow-up round is reviewed by its delta, the security rules whole.** A light delta after a
   hand-over is gated at least once, from the baseline; a delta at level none, or with the gate off,
   follows the rule of a first round. A delta path that is sensitive, named by `may_touch`,
@@ -465,10 +456,8 @@ refused), and the factory's test command passed in a sandbox without network on 
 - **The last review is read-only.** It has read tools and path denials. Its redacted
   comments stay out of the MR text. A workflow with `last_review_comments` can hold delivery for
   a decision on them. If normal preparation reaches an enabled, configured last review, it must
-  pass before Commit. A quick fix judged small skips it. An ordinary failure retries once if the
-  run is still admitted. A second failure stops preparation with `last_review_failed`. A quick fix
-  after it is bounded (`SF_QUICK_FIX_MAX_LINES`,
-  `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again. A workspace's own step after
+  pass before Commit. An ordinary failure retries once if the
+  run is still admitted. A second failure stops preparation with `last_review_failed`. A workspace's own step after
   Implement (`action: skill` in its workflow file) runs with the same rights: it reads with the same
   tools and denials and changes nothing, its answer is redacted, and only its comments that ask for a
   change go to the Implementer, as a Fix.
@@ -500,7 +489,7 @@ refused), and the factory's test command passed in a sandbox without network on 
   fragment; no other claude.ai page, so the field is no open redirect). It is checked when it is
   saved and again before the page links it, and is opened only by your click.
 - **Only the messages you sent count as yours.** Each prompt records who sent it when it is
-  written: your own words (`sf say`, a quick fix, a Resume with a message) and last review
+  written: your own words (`sf say`, a Resume with a message) and last review
   comments you chose to Send are yours; everything the factory sends by itself is its
   own, whatever its text. Only yours reach the reviewers as your decisions, count as evidence for
   a contest and go to the Explainer, so a Report or a repository rule file that imitates the
@@ -688,9 +677,6 @@ refused), and the factory's test command passed in a sandbox without network on 
   preparation that covers another tree than the merged one. The page does not compare the check
   before the merge with the tree of the merge commit. For assurance, compare the successful
   `merge_checked` event with the tree of the actual merge commit and check that the pass came first.
-- **A quick fix's lines reach the merge request read by no reviewer but you.** Within its bound
-  and away from the sensitive paths, no Claude review and no Codex gate read them. The bound is per
-  quick fix, measured from the change you last had: several quick fixes in a row add up.
 - **Code accepted at a clean round is not judged again by a later delta that leaves it alone.**
   A finding about it stands only when the delta breaks it or you ask for it after the clean round;
   a reviewer that misses that link lets it through.

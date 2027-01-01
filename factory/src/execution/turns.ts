@@ -85,7 +85,6 @@ export interface TurnsMr { stopForOpenRebase(job: Job, live: Live, note?: Decisi
 
 export interface TurnsReviews {
   startReview(job: Job): Promise<void>;
-  readonly quickFix: { published(job: Job): Promise<Job> };
   holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean>;
   imageRefs(job: Job, task: string): ImageRef[];
 }
@@ -371,7 +370,7 @@ export class TurnsPart {
         ...(outcome.settled?.ref === undefined ? {} : { implementer_result: outcome.settled.ref }),
       },
     });
-    return { job: await this.#peers.reviews.quickFix.published({ ...job, iteration: number, ...(job.unpublished_cost_usd !== undefined ? { unpublished_cost_usd: 0 } : {}) }), changes };
+    return { job: { ...job, iteration: number, ...(job.unpublished_cost_usd !== undefined ? { unpublished_cost_usd: 0 } : {}) }, changes };
   }
 
   // Call under the operation lock. Record missing batch settlements before replay.
@@ -648,14 +647,6 @@ export class TurnsPart {
 
   checkSay(job: Job, message: string): void {
     this.#user.checkSay(job, message);
-  }
-
-  checkQuickFix(job: Job, message: string): void {
-    this.#user.checkQuickFix(job, message);
-  }
-
-  quickFixInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#user.quickFixInRunner(workspaceName, ticket, message);
   }
 
   sayInRunner(workspaceName: string, ticket: string, message: string, reopens?: { id: string; note: string }): Promise<{ state: JobState; queued: boolean }> {

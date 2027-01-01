@@ -38,7 +38,6 @@ export { runnerLauncher } from './runner-process.js';
 export type RunnerRequest =
   | { kind: 'turn'; prompt: string; images?: ImageRef[] }
   | { kind: 'say'; message: string; reopens?: { id: string; note: string } }
-  | { kind: 'quick_fix'; message: string }
   | { kind: 'fix'; content: string }
   | { kind: 'clean'; sensitive: string[] }
   | { kind: 'review' }
@@ -105,7 +104,15 @@ async function queued(jobDir: string): Promise<string[]> {
     throw error;
   }
 }
-const carriesMessage = (request: RunnerRequest | undefined): request is Extract<RunnerRequest, { kind: 'say' | 'quick_fix' }> => request?.kind === 'say' || request?.kind === 'quick_fix';
+
+type Say = Extract<RunnerRequest, { kind: 'say' }>;
+
+// A stored quick_fix request is a message: an earlier release queued it under that kind. Only what
+// is read changes, so the file keeps the bytes that a continuation bound.
+function parseRequest(text: string): RunnerRequest {
+  const stored = JSON.parse(text) as RunnerRequest | { kind: 'quick_fix'; message: string } | null;
+  return stored?.kind === 'quick_fix' ? { kind: 'say', message: stored.message } : stored as RunnerRequest;
+}
 
 export async function hasRequests(jobDir: string): Promise<boolean> {
   return (await queued(jobDir)).length > 0;
@@ -113,7 +120,7 @@ export async function hasRequests(jobDir: string): Promise<boolean> {
 
 export const advisoryPaths = (jobDir: string): { marker: string; queue: string; replies: string } => ({ marker: join(jobDir, ADVISORY_FILE), queue: queueDir(jobDir), replies: repliesDir(jobDir) });
 
-// Rename a Say or quick fix out of the visible queue before applying it.
+// Rename a Say out of the visible queue before applying it.
 // Keep the original bytes after retirement so a continuation can verify the request it bound.
 const heldPath = (jobDir: string, id: string): string => join(queueDir(jobDir), `.say-${id}.json`);
 const retiredPath = (jobDir: string, id: string): string => join(queueDir(jobDir), `.said-${id}.json`);
@@ -177,13 +184,13 @@ export async function takeRequest(jobDir: string): Promise<{ id: string; request
     }
     let request: RunnerRequest;
     try {
-      request = JSON.parse(text) as RunnerRequest;
+      request = parseRequest(text);
     } catch { // Invalid JSON gets a bad_request reply.
       await rm(path, { force: true });
       await writeReply(jobDir, id, { ok: false, error: { code: 'bad_request', message: 'The request file is not valid JSON.' } });
       continue;
     }
-    if (carriesMessage(request)) {
+    if (request?.kind === 'say') {
       await rename(path, heldPath(jobDir, id));
     } else {
       await rm(path, { force: true });
@@ -193,16 +200,16 @@ export async function takeRequest(jobDir: string): Promise<{ id: string; request
   return undefined;
 }
 
-export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string; kind: 'say' | 'quick_fix'; reopens?: { id: string; note: string } } | undefined> {
+export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string; kind: 'say'; reopens?: Say['reopens'] } | undefined> {
   const bytes = await readFile(retired ? retiredPath(jobDir, id) : heldPath(jobDir, id)).catch(() => undefined);
   const request = bytes === undefined ? undefined : (() => {
     try {
-      return JSON.parse(bytes.toString('utf8')) as RunnerRequest;
+      return parseRequest(bytes.toString('utf8'));
     } catch { // Invalid JSON cannot supply a held Say.
       return undefined;
     }
   })();
-  return !carriesMessage(request) ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message, kind: request.kind, ...(request.kind === 'say' && request.reopens !== undefined ? { reopens: request.reopens } : {}) };
+  return request?.kind !== 'say' ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message, kind: request.kind, ...(request.reopens !== undefined ? { reopens: request.reopens } : {}) };
 }
 
 // Keep requests that a turn in this process may deliver off the visible queue.
@@ -489,7 +496,7 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
           }
           // Without delivery proof, a refusal retires a Say only if no continuation owes it
           // and the journal check confirms it has no binding.
-          const say = carriesMessage(next.request);
+          const say = next.request.kind === 'say';
           const free = say && !reply.ok && !owedSays.has(next.id) && (await bindingOf(next.id)) === undefined;
           if (say && (free || (await delivered(next.id)) === true)) {
             await retireSay(jobDir, next.id);

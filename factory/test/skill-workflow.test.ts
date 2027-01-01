@@ -198,7 +198,7 @@ readers('a failed step stops the job, refuses what needs an Implementer, and Ret
   }
   // The runner asks the same when it takes a request. The last four go on to their own checks.
   const refused: RunnerRequest[] = [
-    { kind: 'say', message: 'Go on.' }, { kind: 'quick_fix', message: 'Change it.' }, { kind: 'fix', content: 'Change it.' }, { kind: 'review' },
+    { kind: 'say', message: 'Go on.' }, { kind: 'fix', content: 'Change it.' }, { kind: 'review' },
     { kind: 'settle', id: 'F1', decision: 'accept', note: '' }, { kind: 'accept' }, { kind: 'simplify' }, { kind: 'clean', sensitive: [] }, { kind: 'move' },
   ];
   for (const request of refused) {

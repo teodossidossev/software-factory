@@ -29,19 +29,19 @@ export type ContinueOnFirstChange = <T>(job: Job, key: string, work: () => Promi
 // Fallback means the frozen workflow has no route for this command.
 export type CommandRoute = { kind: 'decided'; result: unknown } | { kind: 'continue'; key: string } | { kind: 'fallback' };
 
-const COMMAND_NAMES: Readonly<Record<CommandKind | 'quick_fix', string>> = {
-  say: 'a message', quick_fix: 'a quick fix', fix: 'a requested Fix', clean: 'the clean verdict', review: 'Retry review', accept: 'Accept', settle: 'Settle', simplify: 'Simplify', retry: 'Retry',
+const COMMAND_NAMES: Readonly<Record<CommandKind, string>> = {
+  say: 'a message', fix: 'a requested Fix', clean: 'the clean verdict', review: 'Retry review', accept: 'Accept', settle: 'Settle', simplify: 'Simplify', retry: 'Retry',
 };
 
 const BY_HAND = 'Make the change by hand in the job\'s files, or start a new ticket for it.';
 
-function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): string | undefined {
-  const message = kind === 'say' || kind === 'quick_fix';
+function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind): string | undefined {
+  const message = kind === 'say';
   switch (state) {
     case 'needs_human':
       return `${message ? 'Use Retry if the stop offers it' : 'Send a message that says what to do next'}, or start again with the files: sf restart ${workspace} ${ticket} --keep-files.`;
     case 'working':
-      return kind === 'say' ? undefined : `Send a message instead: sf say ${workspace} ${ticket} <message>. The agent reads it while it works.`;
+      return message ? undefined : `Send a message instead: sf say ${workspace} ${ticket} <message>. The agent reads it while it works.`;
     case 'awaiting_review':
       return 'Wait until the reviews end, then send a message.';
     case 'ready_for_human_review':
@@ -52,7 +52,7 @@ function adviceFor({ workspace, ticket, state }: Pick<Job, 'workspace' | 'ticket
   }
 }
 
-export function noRoute(job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind | 'quick_fix'): FactoryError {
+export function noRoute(job: Pick<Job, 'workspace' | 'ticket' | 'state'>, kind: CommandKind): FactoryError {
   const advice = adviceFor(job, kind);
   return new FactoryError('invalid_state', `The workflow engine has no route for ${COMMAND_NAMES[kind]} here. Nothing was changed.${advice === undefined ? '' : ` ${advice}`}`);
 }
@@ -392,14 +392,13 @@ export class WorkflowDispatch implements RunnerWork {
       const resumed = await this.#classic.apply(request);
       return job.paused?.from === 'preparing_mr' ? this.#replayPaused(resumed as Resumed) : resumed;
     }
-    if (request.kind === 'say' || request.kind === 'quick_fix') {
+    if (request.kind === 'say') {
       await this.#workflow.checkSend(job);
     }
     if (request.kind === 'say' && job.state === 'working') {
       return this.#tellWorking(job, request, id);
     }
-    // A quick fix takes the message route and is judged at the end of its turn.
-    const kind = request.kind === 'quick_fix' ? 'say' : commandOf(request);
+    const kind = commandOf(request);
     // Guarded Retry and Go on for a held review round use their own routes, with no command edge.
     const rerun = request.kind === 'say' && atGuardedStop(job) && (await this.#workflow.heldRoundGoOn?.(job, request.message)) === true;
     if (kind === undefined || guardedRetryAt(job, request) || rerun || review || held === 'native') {
@@ -419,7 +418,7 @@ export class WorkflowDispatch implements RunnerWork {
     if (request.kind === 'say' && now.state === 'working') {
       return this.#tellWorking(now, request, id);
     }
-    throw noRoute(now, request.kind === 'quick_fix' ? request.kind : kind);
+    throw noRoute(now, kind);
   }
 
   // If the job leaves working before taking the message, apply it again in the new state.

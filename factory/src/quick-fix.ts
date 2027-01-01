@@ -1,18 +1,17 @@
-// Measure a quick fix against the tree the user received. Only a small, low-risk change
-// can skip the standard review round.
+// The records of the quick fix that an earlier release offered, and the measure of such a change.
+// Neither decides a review: every change takes the ordinary round.
 import * as z from 'zod/v4';
-import { FactoryError } from './errors.js';
 import { pathRiskReasons, type ReviewRules } from './gate-level.js';
 import { runGit } from './git.js';
-import type { FileChange, IterationMeta, Job } from './jobs.js';
+import type { FileChange } from './jobs.js';
 
 export const QUICK_FIX_STATES = ['ready_for_human_review', 'handed_over'] as const;
 export type QuickFixFrom = (typeof QUICK_FIX_STATES)[number];
 
 const OBJECT_ID = /^[0-9a-f]{40,64}$/;
 
-// tree is the handed-over or prepared commit's tree. accepted carries the previous iteration's
-// marked paths into MR preparation so a quick fix does not reopen those findings.
+// What job.json of an earlier release can hold. tree is the tree of the handed-over or prepared
+// commit, accepted the paths marked in the iteration before it. Neither accepts anything here.
 export const quickFixSchema = z.strictObject({
   from: z.enum(QUICK_FIX_STATES),
   tree: z.string().regex(OBJECT_ID),
@@ -116,26 +115,6 @@ export function quickFixDecision(input: QuickFixInput): { quick: boolean; files:
   const outside = new Set((input.files ?? []).filter((file) => file.scope === 'out').map((file) => file.path));
   reasons.push(...paths.filter((path) => outside.has(path)).map((path) => `scope: ${path}`));
   return { quick: reasons.length === 0, files: delta.length, lines, reasons };
-}
-
-const NO_BASELINE = 'The job has no prepared commit to measure a quick fix against. Use sf say.';
-
-export function quickFixBaseline(job: Job): string {
-  const commit = job.state === 'handed_over' ? job.handover?.saved : job.prepared_commit;
-  if (commit == null) {
-    throw new FactoryError('quick_fix_unavailable', NO_BASELINE);
-  }
-  return commit;
-}
-
-export async function quickFixRecord(job: Job, checkout: string, meta: IterationMeta): Promise<QuickFix> {
-  const from = job.state === 'handed_over' ? 'handed_over' : 'ready_for_human_review';
-  const read = await runGit(checkout, ['rev-parse', '--verify', '--quiet', `${quickFixBaseline(job)}^{tree}`]);
-  const tree = read.code === 0 ? read.stdout.toString('utf8').trim() : '';
-  if (!OBJECT_ID.test(tree)) {
-    throw new FactoryError('quick_fix_unavailable', NO_BASELINE);
-  }
-  return { from, tree, accepted: markedPaths(meta.files ?? []) };
 }
 
 export function withoutQuickFix<T extends { quick_fix?: QuickFix }>(job: T): T {

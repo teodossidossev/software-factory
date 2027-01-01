@@ -656,11 +656,11 @@ export class WorkflowSteps {
     }
     const { store, snapshot, checkpoint } = recovery;
     const { workflow } = snapshot.payload;
-    let applied = checkpoint;
-    // Read facts for the iteration being reviewed. A quick fix may now need a full review.
+    // Read facts for the iteration being reviewed. Save them also when a cut left the decision applied,
+    // because the round is planned on them.
     const facts = await gateFacts(this.#ports, job, { status: 'pass' }, 'turn', {}, { workflow, checkpoint });
+    let applied = await store.amend((next) => { next.context.facts = { ...next.context.facts, ...facts }; return true; });
     if (!checkpoint.decisions.applied.includes(id)) {
-      await store.amend((next) => { next.context.facts = { ...next.context.facts, ...facts }; return true; });
       await (checkpoint.decisions.pending?.id === id ? undefined : store.stageDecision(id, decision));
       applied = await store.applyDecision(id);
     }

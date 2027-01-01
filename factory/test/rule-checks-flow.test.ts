@@ -30,7 +30,6 @@ import { fetchRaw } from './support/dashboard-client.js';
 import { exists, until } from './support/gate.js';
 import { eventsOf, killedAndPickedUp, PARALLEL, PREPARED, startedWith, TIMEOUT } from './support/journal-world.js';
 import { command } from './support/own-workflow.js';
-import { asked, finished, PREPARED as QUICK_PREPARED, reach, T as QUICK, within } from './support/quick-fix-world.js';
 import { call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor, wholeFlow } from './support/harness.js';
 
 wholeFlow();
@@ -731,18 +730,6 @@ test('early: with SF_REVIEW=off nothing goes back early; the finding stands in t
   ].join('\n'));
   assert.deepEqual([(await jobIn(run)).state, await fixHeadings(repo, 'RE-16'), await rowsIn(jobs, 'RE-16')], ['awaiting_review', [], []]);
 }));
-
-test('early: a small quick fix gets no review and no early Fix; the finding stands in its Report', async () => {
-  const w = await finished('early-quick', 'ready_for_human_review', { turns: [{ write: { 'README.md': 'hello TODO\n' }, text: 'Report of the quick fix' }, QUICK_PREPARED] });
-  await within(w, async () => {
-    await putChecks(w.env, rules(EARLY_TODO));
-    const { fixes } = (await w.jobs.read('app', QUICK))!;
-    await asked(w);
-    await reach(w, 'ready_for_human_review', 2);
-    assert.equal(await section(w.jobs, QUICK, 2), `## Rule checks\n\n- \`README.md\` lines 1: no-todo: ${TODO_MESSAGE}`);
-    assert.deepEqual([(await w.jobs.read('app', QUICK))!.fixes, await fixHeadings(w.repo, QUICK), await reviewedIn(w.env), await rowsIn(w.jobs, QUICK)], [fixes, [], [1], []]);
-  });
-});
 
 // The runner is SIGKILLed between two writes of the early Fix: its entries saved but not its text, both
 // saved but its step not entered, its step chosen, and the job at work but its prompt not sent.

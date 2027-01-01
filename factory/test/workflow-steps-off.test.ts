@@ -170,8 +170,8 @@ describe('the Claude review off', PARALLEL, () => {
 });
 
 describe('the Codex gate off', PARALLEL, () => {
-  test('Claude reviews every round alone: a Fix, a change asked for in the finished job, a failed review with its Retry, a quick fix in the full loop', TIMEOUT, () => world('gate', {
-    own: file(['codex_gate']), extra: { SF_QUICK_FIX_MAX_LINES: '1' },
+  test('Claude reviews every round alone: a Fix, a change asked for in the finished job, a failed review with its Retry, another change asked for after it', TIMEOUT, () => world('gate', {
+    own: file(['codex_gate']),
     turns: [turn('world'), turn('reader'), PREPARED, turn('user'), PREPARED, turn('guest'), PREPARED], reviews: [FIX, CLEAN, FAILED, CLEAN, CLEAN],
   }, async (w) => {
     assert.equal((await start(w)).claude_review, true);
@@ -181,9 +181,8 @@ describe('the Codex gate off', PARALLEL, () => {
     await reach(w, 'needs_human', 3, 'review_failed');
     await sf(w, 'review');
     await reach(w, READY, 3);
-    await sf(w, 'quickfix', 'Greet the guest.');
+    await sf(w, 'say', 'Greet the guest.');
     await reach(w, READY, 4);
-    assert.deepEqual((await typed(w, 'quick_fix')).map((event) => event.action), ['asked', 'full']);
     assert.deepEqual([await claudeRuns(w), await gateRuns(w)], [['review 1', 'review 2', 'review 3', 'review 3', 'review 4'], 0]);
     for (const iteration of [1, 2, 3, 4]) {
       const { at: _at, ...level } = (await levelOf(w, iteration))!;
@@ -275,19 +274,15 @@ describe('who decides on Simplify', PARALLEL, () => {
   }
 });
 
-test('the hand-over off with SF_HANDOFF=checkout: ready with the notice, the checkout untouched; sf handover hands it over, and a small quick fix from there is handed over again', TIMEOUT, () => world('handover', {
-  own: file(['handover']), extra: { SF_HANDOFF: 'checkout' }, front: 'scope: [README.md]', turns: [turn('reader'), PREPARED, turn('user'), PREPARED], gates: [CLEAN],
+test('the hand-over off with SF_HANDOFF=checkout: ready with the notice, the checkout untouched; sf handover hands it over', TIMEOUT, () => world('handover', {
+  own: file(['handover']), extra: { SF_HANDOFF: 'checkout' }, front: 'scope: [README.md]', turns: [turn('reader'), PREPARED], gates: [CLEAN],
 }, async (w) => {
   await start(w);
   await reach(w, READY, 1);
   assert.deepEqual([(await jobOf(w)).handoff_skipped, git(w.repo, 'rev-parse', '--abbrev-ref', 'HEAD').trim()], [NOTICE, 'main']);
   await sf(w, 'handover');
   const handed = await jobOf(w);
-  assert.deepEqual([handed.state, git(w.repo, 'rev-parse', '--abbrev-ref', 'HEAD').trim()], ['handed_over', handed.branch]);
-  await sf(w, 'quickfix', 'Greet the user.');
-  await reach(w, 'handed_over', 2);
-  assert.deepEqual((await typed(w, 'quick_fix')).map((event) => event.action), ['asked', 'quick']);
-  assert.deepEqual([git(w.repo, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), await readFile(join(w.repo, 'README.md'), 'utf8'), await gateRuns(w)], [handed.branch, 'hello user\n', 1]);
+  assert.deepEqual([handed.state, git(w.repo, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), await readFile(join(w.repo, 'README.md'), 'utf8'), await gateRuns(w)], ['handed_over', handed.branch, 'hello reader\n', 1]);
   await unpinned(w);
 }));
 
@@ -302,7 +297,7 @@ describe('the review rules of a settings file', PARALLEL, () => {
   };
 
   // The settings name neither folder where the file does: a place that reads one of them gives another level, mark, whole file or hand-over below.
-  test('gate_level: auto and one folder in each list, over SF_GATE_LEVEL=full and other lists: the level, the marks, the hand-over, a delta round\'s whole file and a quick fix go by the file', TIMEOUT, () => world('rules', {
+  test('gate_level: auto and one folder in each list, over SF_GATE_LEVEL=full and other lists: the level, the marks, the hand-over and a delta round\'s whole file go by the file, in each round', TIMEOUT, () => world('rules', {
     own: rules('gate_level: auto', 'gate_full_paths: ["db/**"]', 'sensitive_paths: ["deploy/**"]'), front: 'review: claude',
     extra: { SF_GATE_LEVEL: 'full', SF_HANDOFF: 'checkout', SF_GATE_FULL_PATHS: 'deploy/**', SF_SENSITIVE_PATHS: 'other/**' },
     turns: [written(DEPLOY, 'one'), PREPARED, written(DB, 'two'), PREPARED, written(DB, 'three'), PREPARED], reviews: [accepting, accepting, accepting], gates: [accepting, accepting, accepting],
@@ -322,9 +317,8 @@ describe('the review rules of a settings file', PARALLEL, () => {
       assert.ok(prompt.includes(whole), prompt.slice(0, 3000));
     }
 
-    await sf(w, 'quickfix', 'Rename the table.');
+    await sf(w, 'say', 'Rename the table.');
     await reach(w, READY, 3);
-    assert.deepEqual((await typed(w, 'quick_fix')).map(({ action, reasons }) => [action, reasons]), [['asked', undefined], ['full', [NAMED]]]);
     assert.deepEqual(await reasonsOf(w, 3), ['full', true, ['delta since iteration 2: 1 file, 2 lines', NAMED]]);
     assert.deepEqual((await typed(w, 'gate_level')).map(({ iteration, reasons }) => [iteration, (reasons as string[]).at(-1)]), [[1, `sensitive: ${DEPLOY}`], [2, NAMED], [3, NAMED]]);
     assert.deepEqual([await claudeRuns(w), await gateRuns(w)], [['review 1', 'review 2', 'review 3'], 3]);

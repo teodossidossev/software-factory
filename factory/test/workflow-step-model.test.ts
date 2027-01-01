@@ -190,7 +190,7 @@ async function nextRun(w: World): Promise<Array<string | undefined>> {
 }
 const nextLaunch = async (w: World, handler: ModelLaunch): Promise<string | undefined> => (await launchModel(ports(w), await jobOf(w), handler)).model;
 
-test('each agent step launches with its own model of the workflow frozen at the claim, and each Claude step with its own effort, the Task\'s override over the overlay\'s; its result and gate.json name the model, and a reviewer\'s result its effort; Fix keeps the session; so does each step a quick fix runs again', TIMEOUT, async () => {
+test('each agent step launches with its own model of the workflow frozen at the claim, and each Claude step with its own effort, the Task\'s override over the overlay\'s; its result and gate.json name the model, and a reviewer\'s result its effort; Fix keeps the session; so does each step that a message to the ready job runs again', TIMEOUT, async () => {
   const w = await world('step-model-all', TUNED, { front: 'overrides: simplify:model=task-simplify, fix:effort=max\n' });
   await script(w.env, [held('world'), turn('reader'), MR_TURN, turn('quick reader'), MR_TURN]);
   await reviewScript(w.env, [FIX, CLEAN, SIMPLE, LAST, CLEAN, LAST]);
@@ -215,10 +215,12 @@ test('each agent step launches with its own model of the workflow frozen at the 
       assert.deepEqual([await results(w, 'review', iteration), await results(w, 'gate', iteration), await gateRecord(w, iteration)], [['own-claude_review'], ['own-codex_gate'], ['own-codex_gate', 'overlay']]);
     }
     assert.deepEqual([await results(w, 'simplify', 2), await results(w, 'last-review', 2)], [['task-simplify'], ['own-last_review']]);
-    await cli(w, 'quickfix', 'app', T, 'Say it quickly.');
+    await cli(w, 'say', 'app', T, 'Say it quickly.');
     await waitFor(served, T, 'ready_for_human_review', 3);
     assert.equal((await jobOf(w)).workflow_superseded, undefined);
     assert.deepEqual([(await turnArgs(w)).slice(3), (await turnEfforts(w)).slice(3)], [['own-fix', 'own-mr_text'], ['max', 'medium']]);
+    assert.deepEqual([(await reviewArgs(w)).slice(4), (await reviewEfforts(w)).slice(4), await gateArgs(w)], [['own-claude_review', 'own-last_review'], ['medium', 'low'], ['own-codex_gate']]);
+    assert.deepEqual([await results(w, 'review', 3), await results(w, 'gate', 3), await gateRecord(w, 3), await results(w, 'last-review', 3)], [['own-claude_review'], ['own-codex_gate'], ['own-codex_gate', 'overlay'], ['own-last_review']]);
     assert.deepEqual(await turnResults(w), await turnArgs(w));
   });
 });

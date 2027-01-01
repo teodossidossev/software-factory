@@ -265,7 +265,7 @@ sf say my-app APP-12 "Use the date helper in src/util/date.ts instead of a new o
   (from `ready_for_human_review` the worktree is opened again from the branch, and the prepared
   commit is dropped: the change goes through review and Clean again). Its iteration is reviewed like
   any other, but it is not a Fix section and does not count toward `SF_MAX_ITERATIONS`; at a limit
-  stop, and from `ready_for_human_review` or `handed_over` (as a quick fix too), it starts the
+  stop, and from `ready_for_human_review` or `handed_over`, it starts the
   limits' counts again; the fewest open findings a round must beat stay.
 - In `handed_over` it is **Ask for changes**: your edits in the checkout go back into the job first
   ([Review and merge](review-and-merge.md#ask-for-changes)).

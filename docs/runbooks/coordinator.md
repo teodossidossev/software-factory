@@ -243,7 +243,7 @@ came from the Task itself or from e2e specs nobody ran.
 - **Conventions are not a notebook.** No Task edits the repository's shared conventions or
   `AGENTS.md` to record project state. A convention change is its own ticket that the user
   approves.
-- **Messages follow the same rules.** What you send into a running job (`sf say`, `sf quickfix`)
+- **Messages follow the same rules.** What you send into a running job (`sf say`)
   is held to the rules a Task file is. Before you tell a job that its change broke a spec, run the
   spec on the base as well (`baseline-on-master.sh`).
 - **Run the e2e specs of the changed area before the hand-over** (`cy-on-checkout.sh`, one run at

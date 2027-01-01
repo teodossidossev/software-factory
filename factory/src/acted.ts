@@ -5,7 +5,7 @@ import { type JobStore, now } from './jobs.js';
 // Merged — archive skips recording because the ticket may already point to another job.
 export const ACTED_COMMANDS: ReadonlySet<string> = new Set([
   'start', 'restart', 'pause', 'resume', 'abort',
-  'say', 'quickfix', 'review', 'retry', 'answer', 'accept', 'simplify', 'settle', 'decide', 'decision-resolve', 'screenshots-confirm',
+  'say', 'review', 'retry', 'answer', 'accept', 'simplify', 'settle', 'decide', 'decision-resolve', 'screenshots-confirm',
   'last-review-send', 'last-review-dismiss',
   'approve', 'mr-create', 'mr-merge', 'mr-save', 'mr-reset', 'handover', 'takeback', 'handed-done',
 ]);

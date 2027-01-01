@@ -3,7 +3,6 @@
 import { FactoryError } from './errors.js';
 import { claudeReviews, type GateRecord, type Job, type JobState, PAUSABLE_STATES, RESTARTABLE_STATES, RESUMABLE_STATES, type ReviewRecord, statesWith, TERMINAL_STATES } from './jobs.js';
 import type { Decision, LedgerEntry } from './ledger.js';
-import { QUICK_FIX_STATES } from './quick-fix.js';
 import { actedVerdict, type ReviewItem } from './review.js';
 import { usageLimit } from './usage-limit.js';
 
@@ -11,7 +10,7 @@ export type StopKind = 'decision' | 'error';
 export type StopGroup = 'gate' | 'ledger' | 'limit' | 'simplify' | 'tests';
 // review-mr opens the Merge request screen on the page and has no job command.
 export const ACTION_IDS = [
-  'approve', 'abort', 'say', 'quickfix', 'goon', 'review', 'retry', 'answer-yes', 'answer-no', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status',
+  'approve', 'abort', 'say', 'goon', 'review', 'retry', 'answer-yes', 'answer-no', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status',
   'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done', 'merged-archive', 'mr-save', 'mr-reset', 'review-mr',
 ] as const;
 export type ActionId = (typeof ACTION_IDS)[number];
@@ -362,10 +361,6 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
       return terminal ? `the job is already ${job.state}.` : '';
     case 'archive':
       return terminal ? landingFence(facts.landing) : 'only a finished job is archived.';
-    case 'quickfix':
-      // The command also checks for the commit the quick fix would be measured against.
-      return (QUICK_FIX_STATES as readonly string[]).includes(job.state)
-        ? '' :`a quick fix needs a job ready for review or handed over; it is ${job.state}.`;
     case 'merged-archive':
       return job.state === 'ready_for_human_review' || job.state === 'handed_over' || job.state === 'pushed'
         ? landingFence(facts.landing) : `only for a job ready for review, handed over or pushed; it is ${job.state}.`;

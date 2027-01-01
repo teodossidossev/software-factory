@@ -125,11 +125,6 @@ export class UserTurns {
     }
   }
 
-  // A quick fix can go straight to MR preparation if the change stays within its limits.
-  quickFix(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#peers.control.request(workspaceName, ticket, { kind: 'quick_fix', message }) as Promise<{ state: JobState; queued: boolean }>;
-  }
-
   checkQuickFix(job: Job, message: string): void {
     const begun = quickFixBegun(job);
     if (!begun && job.state !== 'ready_for_human_review' && job.state !== 'handed_over') {

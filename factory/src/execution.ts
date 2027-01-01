@@ -261,11 +261,6 @@ export class Execution implements RunnerWork {
     return this.#parts.turns.say(workspaceName, ticket, message);
   }
 
-  // Skip the review round if the quick fix stays small.
-  quickFix(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#parts.turns.quickFix(workspaceName, ticket, message);
-  }
-
   // Send uses the stored comment text and dismisses the other comments the page showed.
   sendLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[], shownIds: string[]): Promise<{ state: JobState; queued: boolean }> {
     return this.#parts.turns.sendLastReview(workspaceName, ticket, iteration, ids, shownIds);

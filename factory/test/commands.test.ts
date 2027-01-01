@@ -85,6 +85,17 @@ test('every command of the CLI is in sf help once, with its usage line; the line
   assert.ok(!lines.some((line) => /^ {2}sf pins\b/.test(line)), 'sf help has an sf pins line');
 });
 
+test('sf quickfix is an unknown command: exit 2 with the ordinary answer and the usage, and sf --help does not name it', async () => {
+  const env = await newEnv('commands-quickfix');
+  const help = await runCli(env, ['--help']);
+  assert.equal(help.code, 0, help.stderr);
+  assert.doesNotMatch(help.stdout, /quick-?\s?fix/i);
+  for (const name of ['quickfix', 'no-such-command']) {
+    const answer = await runCli(env, [name, 'app', 'T-1', 'words']);
+    assert.deepEqual([answer.code, answer.stdout, answer.stderr], [2, '', `sf: unknown command "${name}".\n\n${help.stdout}`], name);
+  }
+});
+
 test('sf retry: an accepted Retry prints the lines of its reply and does not fail, with an iteration and at a decision alike', () => {
   assert.deepEqual(answerLines(COMMANDS.retry, { state: 'needs_human', decision: 'x' }, {}), { lines: ['state: needs_human', 'decision: x'], failed: false });
   assert.deepEqual(answerLines(COMMANDS.retry, { state: 'preparing_mr', iteration: 2, branch: 'T-1-x' }, {}), { lines: ['state: preparing_mr', 'iteration: 2', 'branch: T-1-x'], failed: false });
@@ -333,8 +344,10 @@ test('a wrong argument count gives the command\'s one message, from the CLI (exi
     // A flag the command does not take, refused by the socket as by the CLI.
     const flag = await callSocket(env.state, { command: socketName(COMMANDS.approve), args: ['app', 'T-1', '--bogus'] });
     assert.equal(flag.ok ? 'ok' : flag.error.code, 'bad_request');
-    const unknown = await callSocket(env.state, { command: 'queue-bogus', args: [] });
-    assert.deepEqual(unknown, { ok: false, error: { code: 'bad_request', message: 'Unknown command "queue-bogus".' } });
+    for (const [command, args] of [['queue-bogus', []], ['quickfix', ['app', 'T-1', 'words']]] as const) {
+      const unknown = await callSocket(env.state, { command, args: [...args] });
+      assert.deepEqual(unknown, { ok: false, error: { code: 'bad_request', message: `Unknown command "${command}".` } });
+    }
   } finally {
     await stop(served);
   }

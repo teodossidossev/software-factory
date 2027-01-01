@@ -596,7 +596,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 >
 > - **Why.** A targeted revision kept every word of a decision of the user and could still put a line into the same list item, so that the item said something else. Nothing told the user.
 > - **The rule.** An item or a paragraph that stays word for word gets no line that it did not hold before: none above it, none below it and none nested in it, be it new or from elsewhere in the Task. In a text whose last word is not a planner's, or of which no planner is known, the same holds for every item and paragraph of a decisions section.
-> - **What stays possible.** A choice that is missing gets an item of its own in “Decisions taken without asking”, and a clarification gets an item or a paragraph of its own. A decision in a planner's text that names no person can still get a line more.
+> - **What stays possible.** A choice that is missing gets an item of its own in “Decisions taken without asking”, and a clarification gets an item or a paragraph of its own. A decision in a planner's text that names no person can still get a line more. In the two other kinds of text so can an item or a paragraph outside the decisions sections that stays only for its quotation, or only because no planner is known.
 > - **What happens then.** The answer is refused as a whole, as one that takes a protected line out of its item is. Nothing of it is saved, and the attempt counts as failed.
 
 ## Consequences

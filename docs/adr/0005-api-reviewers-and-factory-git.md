@@ -389,7 +389,9 @@ its own, one after the other, and the factory works after each.
 1. **The command.** `sf quickfix` goes, with the tests that start a quick fix. Nothing starts one any more. One that
    was asked for before ends as it began, with the exception from the reviews.
 2. **The engine.** What carries a quick fix out goes, and the exception with it. A request that still waits with the
-   old mark counts as a message. A job that still has the mark takes the whole round.
+   old mark counts as a message. A job that still has the mark takes the whole round. One whose reviews were
+   skipped before the update goes on from the step where it stands, and the factory does not merge it by itself,
+   because that round has no clean verdict.
 3. **The two limits in the settings.** They have no effect any more. A settings file or a saved job that names them
    still loads.
 4. **What is left** of it in the data of the tests and in the documents.

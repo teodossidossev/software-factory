@@ -2781,6 +2781,30 @@ test('All workspaces: a value chosen there is a line of the bar with who gets it
   }, { others: ['docs'] });
 });
 
+test('a quick fix\'s two sizes in the shared file and in a workspace\'s: no row names them, another value saved in either file leaves their lines as they are written, and the YAML view shows the file with them', async () => {
+  await withSite(async (site) => {
+    const sizes = 'limits: # since spring\n  quick_fix_max_lines:   60 # ours\n  quick_fix_max_files: 4\n';
+    const steps = (level: string): string => `steps:\n  implement:\n    effort: ${level}\n`;
+    await site.put(`${HEAD}${sizes}${steps('high')}`, `${EXTENDS_SHARED}${sizes}${steps('low')}`);
+    for (const [hash, name, head, saved] of [['#workflow/_shared:implement', '_shared', HEAD, 'max'], ['#workflow/app:implement', 'app', EXTENDS_SHARED, 'medium']] as const) {
+      const form = await openForm(site, hash);
+      const { page } = form;
+      await choose(form, IMPLEMENT_EFFORT, saved);
+      await clickNamed(form, 'save');
+      assert.equal(barSays(page), `Saved workflows/${name}.yaml.`);
+      assert.equal(await textIn(site, name), `${head}${sizes}${steps(saved)}`);
+      select(page, 'fix');
+      assert.deepEqual([heading(page), Object.keys(rows(page)).filter((row) => /quick/i.test(row))], ['Fix', []]);
+      control(page, 'yaml').click();
+      await form.settle();
+      assert.equal(source(page).value, `${head}${sizes}${steps(saved)}`);
+    }
+    const selection = await readOk(site);
+    assert.equal(stepIn(selection, 'implement').effort, 'medium');
+    assert.doesNotMatch(JSON.stringify(selection), /quick_fix_max|SF_QUICK_FIX/);
+  });
+});
+
 test('who gets a shared value: each workspace once, by its file, for one and for several, at a step\'s value and at a planning one, for somebody who cannot edit and in the panel beside the text; not at an action\'s setting that is named like a value of the form', async () => {
   const shared = file('classic', { bindings: { actions: { simplify: { executor: 'claude', handler: 'simplify', settings: { enabled: 'SF_HANDOFF' } } } } });
   const own = `${over('low').replace('low', 'null')}planning:\n  task_check:\n    executor: both\n`;

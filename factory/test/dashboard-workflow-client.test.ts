@@ -71,7 +71,7 @@ function yamlOf(steps: string[]): { yaml: string; lines: Record<string, { start:
 const LIMITS = {
   iterations: null, cost_usd: null, codex_tokens: null, stalled_review_rounds: 3, stalled_gate_rounds: 5, implementer_max_turns: 150,
   implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 },
-  quick_fix_max_lines: null, quick_fix_max_files: null, tool_stall_minutes: null, technical_failure_retries: 1,
+  tool_stall_minutes: null, technical_failure_retries: 1,
 };
 
 // app: a parallel group with a nested sequence (its steps the group's cards), a disabled optional
@@ -2537,12 +2537,12 @@ function ofTwoEngines(selection: Classic, engine: string): Record<string, unknow
   };
 }
 
-test('workflow client: a step\'s limits by its action: each once, in the place of its setting\'s row, with its number and who set it: the workspace\'s file, the shared one, the environment, nobody', async () => {
-  const [TURNS, CONTINUES, ROUNDS, BUDGET, HUNG, LINES, FILES] = ['Turn limit', 'Continues after the turn limit', 'Rounds without progress', 'Token budget', 'Hung command', 'Quick fix without a review, changed lines', 'Quick fix without a review, files'];
+test('workflow client: a step\'s limits by its action: each once, in the place of its setting\'s row, with its number and who set it: the workspace\'s file, the shared one, the environment, nobody; no step shows the two sizes of a quick fix that a file or the environment still names', async () => {
+  const [TURNS, CONTINUES, ROUNDS, BUDGET, HUNG] = ['Turn limit', 'Continues after the turn limit', 'Rounds without progress', 'Token budget', 'Hung command'];
   const files = ['limits:', '  implementer_max_turns: 3000', '  implementer_turn_limit_continues: 0', '  review_max_turns: 90', '  stalled_review_rounds: 6', '  stalled_gate_rounds: 9', '  gate_token_budget: {tokens_per_block: 7000000, changed_lines_per_block: 300}', '  quick_fix_max_lines: 1500', '  quick_fix_max_files: 6', '  tool_stall_minutes: 25'];
   const env = { SF_MAX_TURNS: '3000', SF_TURN_LIMIT_CONTINUES: '0', SF_REVIEW_MAX_TURNS: '90', SF_MAX_ITERATIONS: '6', SF_GATE_MAX_ROUNDS: '9', SF_GATE_MAX_TOKENS: '7000000', SF_QUICK_FIX_MAX_LINES: '1500', SF_QUICK_FIX_MAX_FILES: '6', SF_TOOL_STALL_MIN: '25' };
-  const set = { turns: '3,000', continues: '0', review: '90', rounds: '6', gate: '9', budget: '7,000,000 tokens for every started 300 changed lines', lines: 'at most 1,500', files: 'at most 6', hung: 'ended after 25 minutes with no process running' };
-  const factory = { turns: '150', continues: '1', review: '60', rounds: '3', gate: '5', budget: '5,000,000 tokens for every started 2,000 changed lines', lines: 'at most 30', files: 'at most 2', hung: 'ended after 10 minutes with no process running' };
+  const set = { turns: '3,000', continues: '0', review: '90', rounds: '6', gate: '9', budget: '7,000,000 tokens for every started 300 changed lines', hung: 'ended after 25 minutes with no process running' };
+  const factory = { turns: '150', continues: '1', review: '60', rounds: '3', gate: '5', budget: '5,000,000 tokens for every started 2,000 changed lines', hung: 'ended after 10 minutes with no process running' };
   // The answer of the shared file's limits: the same numbers, each from that file (test/workflow-shared-page.test.ts reads one from the disk).
   const shared = await classic('app', {}, files);
   Object.values(shared.job_limits).forEach((limit) => { limit.from = 'shared'; });
@@ -2560,15 +2560,15 @@ test('workflow client: a step\'s limits by its action: each once, in the place o
     const hung = `${HUNG}|${numbers.hung} · ${words('SF_TOOL_STALL_MIN')}`;
     assert.deepEqual([actionRows(page, 'implement'), actionRows(page, 'mr_text')], [[...turns, hung], [...turns, hung]]);
     assert.deepEqual(actionRows(page, 'fix'), [
-      ...turns, `${ROUNDS}|${numbers.rounds} · ${words('SF_MAX_ITERATIONS')}`, hung,
-      `${LINES}|${numbers.lines} · ${words('SF_QUICK_FIX_MAX_LINES')}`, `${FILES}|${numbers.files} · ${words('SF_QUICK_FIX_MAX_FILES')}`, 'Fix session|resume (SF_FIX_SESSION, default)',
+      ...turns, `${ROUNDS}|${numbers.rounds} · ${words('SF_MAX_ITERATIONS')}`, hung, 'Fix session|resume (SF_FIX_SESSION, default)',
     ]);
+    assert.doesNotMatch(root(page).textContent, /quick fix|SF_QUICK_FIX/i);
     assert.deepEqual([actionRows(page, 'claude_review'), actionRows(page, 'simplify')], [[review], [review]]);
     assert.deepEqual(actionRows(page, 'last_review'), [review, 'Last review skill|not set (last_review_skill, default)']);
     assert.deepEqual(actionRows(page, 'codex_gate').slice(-2), [`${BUDGET}|${numbers.budget} · ${words('SF_GATE_MAX_TOKENS')}`, `${ROUNDS}|${numbers.gate} · ${words('SF_GATE_MAX_ROUNDS')}`]);
     // The design review's session takes the setting whatever the file says; a step without a session has no limit.
     assert.deepEqual(actionRows(page, 'design_review'), [`${TURNS}|${design}`]);
-    assert.ok(actionRows(page, 'tests').every((row) => ![TURNS, CONTINUES, ROUNDS, BUDGET, HUNG, LINES, FILES].includes(row.split('|')[0]!)));
+    assert.ok(actionRows(page, 'tests').every((row) => ![TURNS, CONTINUES, ROUNDS, BUDGET, HUNG].includes(row.split('|')[0]!)));
     // No limit on the canvas but the rounds of a route.
     assert.doesNotMatch(shownText(root(page).querySelector('.wp-railcard')!).replace(/, up to \d+ rounds without progress/, ''), /turn limit|token budget|without progress|hung command|quick fix/i);
   }
@@ -2588,27 +2588,24 @@ test('workflow client: the limits go by the action\'s handler, not by a step\'s 
   const [turns, continues, rounds] = [
     'Turn limit|150 · the factory\'s own (SF_MAX_TURNS is not set)', 'Continues after the turn limit|1 · the factory\'s own (SF_TURN_LIMIT_CONTINUES is not set)', 'Rounds without progress|3 · the factory\'s own (SF_MAX_ITERATIONS is not set)',
   ];
-  // The three no setting of the action is bound for, always after the last of those that are.
-  const more = [
-    'Hung command|ended after 10 minutes with no process running · the factory\'s own (SF_TOOL_STALL_MIN is not set)',
-    'Quick fix without a review, changed lines|at most 30 · the factory\'s own (SF_QUICK_FIX_MAX_LINES is not set)', 'Quick fix without a review, files|at most 2 · the factory\'s own (SF_QUICK_FIX_MAX_FILES is not set)',
-  ];
+  // The one no setting of the action is bound for, always after the last of those that are.
+  const hung = 'Hung command|ended after 10 minutes with no process running · the factory\'s own (SF_TOOL_STALL_MIN is not set)';
   const bound = (selection: Classic, handler: string, settings: Array<[string, string]>): Classic => ({
     ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' && node.action_handler === handler ? { ...node, action_settings: settings.map(([field, setting]) => ({ field, setting })) } : node)),
   });
   const plain = project([]);
   for (const [settings, expected] of [
     // None of its limits' settings: at the end of the action's.
-    [[['session', 'SF_FIX_SESSION']], ['Fix session|resume (SF_FIX_SESSION, default)', turns, continues, rounds, ...more]],
-    [[], [turns, continues, rounds, ...more]],
+    [[['session', 'SF_FIX_SESSION']], ['Fix session|resume (SF_FIX_SESSION, default)', turns, continues, rounds, hung]],
+    [[], [turns, continues, rounds, hung]],
     // One of them: the others right after it.
-    [[['turn_limit_continues', 'SF_TURN_LIMIT_CONTINUES'], ['session', 'SF_FIX_SESSION']], [continues, turns, rounds, ...more, 'Fix session|resume (SF_FIX_SESSION, default)']],
+    [[['turn_limit_continues', 'SF_TURN_LIMIT_CONTINUES'], ['session', 'SF_FIX_SESSION']], [continues, turns, rounds, hung, 'Fix session|resume (SF_FIX_SESSION, default)']],
     // The rounds bound too, before the turns: each in its setting's place.
-    [[['rounds', 'SF_MAX_ITERATIONS'], ['session', 'SF_FIX_SESSION'], ['max_turns', 'SF_MAX_TURNS']], [rounds, 'Fix session|resume (SF_FIX_SESSION, default)', turns, continues, ...more]],
+    [[['rounds', 'SF_MAX_ITERATIONS'], ['session', 'SF_FIX_SESSION'], ['max_turns', 'SF_MAX_TURNS']], [rounds, 'Fix session|resume (SF_FIX_SESSION, default)', turns, continues, hung]],
     // The reviewers' setting as its turn limit, which its session never takes.
-    [[['max_turns', 'SF_REVIEW_MAX_TURNS'], ['session', 'SF_FIX_SESSION']], ['Fix session|resume (SF_FIX_SESSION, default)', turns, continues, rounds, ...more]],
+    [[['max_turns', 'SF_REVIEW_MAX_TURNS'], ['session', 'SF_FIX_SESSION']], ['Fix session|resume (SF_FIX_SESSION, default)', turns, continues, rounds, hung]],
     // One setting twice.
-    [[['max_turns', 'SF_MAX_TURNS'], ['more_turns', 'SF_MAX_TURNS']], [turns, continues, rounds, ...more]],
+    [[['max_turns', 'SF_MAX_TURNS'], ['more_turns', 'SF_MAX_TURNS']], [turns, continues, rounds, hung]],
   ] as Array<[Array<[string, string]>, string[]]>) {
     assert.deepEqual(actionRows(await openWorkflow(bound(plain, 'fix', settings)), 'fix'), expected, JSON.stringify(settings));
   }

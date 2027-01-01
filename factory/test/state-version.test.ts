@@ -835,7 +835,7 @@ test('the migration 32 → 33 (a quick fix\'s size and the hung command\'s minut
     const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', sources: {} } as unknown as Config;
     const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, join(dir, 'no-settings'), { members: async () => new Set() });
     const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
-    const { quick_fix_max_lines: _lines, quick_fix_max_files: _files, tool_stall_minutes: _minutes, ...limits } = payload.workflow.limits;
+    const { tool_stall_minutes: _minutes, ...limits } = payload.workflow.limits;
     payload.workflow.limits = limits;
     payload.resolved_limits = ['stalled_review_rounds', 'stalled_gate_rounds', 'implementer_max_turns', 'implementer_turn_limit_continues', 'review_max_turns', 'gate_token_budget'];
     const old = Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`);
@@ -848,6 +848,39 @@ test('the migration 32 → 33 (a quick fix\'s size and the hung command\'s minut
     // An older runner (format 32) refuses the state: its snapshot check knows none of the three names.
     await assert.rejects(checkStateVersion(dir, { current: 32 }), (error: unknown) => error instanceof FactoryError && error.code === 'state_too_new');
     assert.equal(await versionIn(dir), String(STATE_VERSION));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a snapshot that names a quick fix\'s two sizes, in its limits and in resolved_limits, passes its check in the state of this version and is handed back as it is saved, its bytes as they were; with one value changed under the old digest it is refused, and so is one with the two names in another order and a digest that fits', async () => {
+  const dir = await stateDir();
+  try {
+    const jobDir = join(dir, 'jobs', 'app', 'B-1');
+    await mkdir(jobDir, { recursive: true });
+    const config = { review: true, gate: { on: true, codexPath: '/bin/codex' }, claudeReview: 'ticket', toolStallMin: 25, sources: {} } as unknown as Config;
+    const bytes = await prepareWorkflowSnapshot({ name: 'app', readCheckout: '/repo', workCheckout: '/repo' }, config, '', undefined, join(dir, 'no-settings'), { members: async () => new Set() });
+    const { payload } = JSON.parse(bytes.toString('utf8')) as { payload: WorkflowSnapshotV1 };
+    assert.doesNotMatch(bytes.toString('utf8'), /quick_fix_max/);
+    const six = ['stalled_review_rounds', 'stalled_gate_rounds', 'implementer_max_turns', 'implementer_turn_limit_continues', 'review_max_turns', 'gate_token_budget'] as const;
+    Object.assign(payload.workflow.limits, { quick_fix_max_lines: 60, quick_fix_max_files: 4 });
+    payload.resolved_limits = [...six, 'quick_fix_max_lines', 'quick_fix_max_files', 'tool_stall_minutes'];
+    const bytesOf = (digest: string, saved: WorkflowSnapshotV1): Buffer => Buffer.from(`${JSON.stringify({ digest, payload: saved }, null, 2)}\n`);
+    const old = bytesOf(workflowSnapshotDigest(payload), payload);
+    await writeWorkflowSnapshot(jobDir, old);
+    await writeFile(join(dir, STATE_VERSION_FILE), `${STATE_VERSION}\n`);
+    await checkStateVersion(dir);
+    const read = (await readVerifiedSnapshot(jobDir, 'workflow'))!;
+    assert.deepEqual({ digest: read.digest, payload: read.payload }, JSON.parse(old.toString('utf8')));
+    assert.deepEqual([await readFile(join(jobDir, SNAPSHOT_FILE)), await readdir(jobDir), await versionIn(dir)], [old, [SNAPSHOT_FILE], String(STATE_VERSION)]);
+
+    const changed = structuredClone(payload);
+    changed.workflow.limits.quick_fix_max_files = 5;
+    await writeWorkflowSnapshot(jobDir, bytesOf(read.digest, changed));
+    await assert.rejects(readVerifiedSnapshot(jobDir, 'workflow'), { code: 'snapshot_mismatch' });
+    const turned: WorkflowSnapshotV1 = { ...payload, resolved_limits: [...six, 'quick_fix_max_files', 'quick_fix_max_lines', 'tool_stall_minutes'] };
+    await writeWorkflowSnapshot(jobDir, bytesOf(workflowSnapshotDigest(turned), turned));
+    await assert.rejects(readVerifiedSnapshot(jobDir, 'workflow'), { code: 'snapshot_malformed' });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -415,23 +415,21 @@ type WpLimits = Partial<NonNullable<WfShown['job_limits']>>;
 type WpLimitName = keyof WpLimits;
 type WpLimit = NonNullable<WpLimits[WpLimitName]>;
 
-// Quick fixes run in the Fix step. Design review has its own action setting for turns.
+// Design review has its own action setting for turns.
 const WP_TURNS: readonly WpLimitName[] = ['implementer_max_turns', 'implementer_turn_limit_continues'];
 const WP_LIMITS: Readonly<Record<string, readonly WpLimitName[]>> = {
   implement: [...WP_TURNS, 'tool_stall_minutes'], mr_text: [...WP_TURNS, 'tool_stall_minutes'],
-  fix: [...WP_TURNS, 'stalled_review_rounds', 'tool_stall_minutes', 'quick_fix_max_lines', 'quick_fix_max_files'],
+  fix: [...WP_TURNS, 'stalled_review_rounds', 'tool_stall_minutes'],
   claude_review: ['review_max_turns'], simplify: ['review_max_turns'], last_review: ['review_max_turns'], skill: ['review_max_turns'],
   codex_gate: ['gate_token_budget', 'stalled_gate_rounds'],
 };
 const WP_LIMIT_NAMES: Readonly<Record<WpLimitName, string>> = {
   implementer_max_turns: 'Turn limit', implementer_turn_limit_continues: 'Continues after the turn limit', review_max_turns: 'Turn limit',
   stalled_review_rounds: 'Rounds without progress', stalled_gate_rounds: 'Rounds without progress', gate_token_budget: 'Token budget',
-  quick_fix_max_lines: 'Quick fix without a review, changed lines', quick_fix_max_files: 'Quick fix without a review, files', tool_stall_minutes: 'Hung command',
+  tool_stall_minutes: 'Hung command',
 };
 const wpCount = (value: number): string => value.toLocaleString('en-US');
-const wpAtMost = (value: number): string => `at most ${wpCount(value)}`;
 const WP_LIMIT_WORDS: Readonly<Partial<Record<WpLimitName, (value: number) => string>>> = {
-  quick_fix_max_lines: wpAtMost, quick_fix_max_files: wpAtMost,
   tool_stall_minutes: (minutes) => (minutes === 0 ? 'not watched' : `ended after ${wpCount(minutes)} ${minutes === 1 ? 'minute' : 'minutes'} with no process running`),
 };
 

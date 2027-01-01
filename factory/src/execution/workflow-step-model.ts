@@ -13,7 +13,7 @@ import { activeAttempts, type WorkflowCheckpointV1 } from '../workflow-checkpoin
 import { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import { SKIPPED } from '../workflow-conditions.js';
 import { place } from '../workflow-graph.js';
-import { declaredLimit, factoryLimit, type Group, isGroup, type LimitName, type LimitValue, type Step } from '../workflow-schema.js';
+import { declaredLimit, factoryLimit, type Group, isGroup, type LimitName, type LimitValue, type SavedLimitName, type Step } from '../workflow-schema.js';
 import { readVerifiedSnapshot, stateError } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { JobStorePort, SettingsPort } from './ports.js';
@@ -41,7 +41,7 @@ const TURN_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'] satisfi
 export interface FrozenStep { step: Step; action: ActionBinding | undefined; handler: string | undefined; parent: Group | undefined }
 
 // resolved names the limits frozen at claim. A run may have no checkpoint yet.
-export interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; resolved: readonly LimitName[]; checkpoint: WorkflowCheckpointV1 | undefined }
+export interface FrozenRun { workflow: EffectiveWorkflow; steps: FrozenStep[]; resolved: readonly SavedLimitName[]; checkpoint: WorkflowCheckpointV1 | undefined }
 
 function settingOf(ports: StepModelPorts, handler: ModelLaunch): StepModel {
   const { config } = ports.settings;
@@ -122,7 +122,7 @@ function effortOf(run: FrozenRun | undefined, at: FrozenStep | undefined): Revie
   return resolveWorkflowEffort(at.step, executor, undefined, failed) as ReviewEffort | undefined;
 }
 
-export interface FrozenLimits { workflow: Pick<EffectiveWorkflow, 'limits'>; resolved_limits?: readonly LimitName[] | undefined }
+export interface FrozenLimits { workflow: Pick<EffectiveWorkflow, 'limits'>; resolved_limits?: readonly SavedLimitName[] | undefined }
 
 // Undefined unless the claim froze this limit. A template value alone does not freeze it.
 export function frozenLimit<N extends LimitName>({ workflow, resolved_limits: resolved = [] }: FrozenLimits, name: N): LimitValue<N> | undefined {
@@ -140,11 +140,6 @@ export async function reviewLimits(ports: StepModelPorts, job: Job): Promise<Rev
   return {
     stalled_review_rounds: limitOf(ports, run, 'stalled_review_rounds'), stalled_gate_rounds: limitOf(ports, run, 'stalled_gate_rounds'), gate_token_budget: limitOf(ports, run, 'gate_token_budget'),
   };
-}
-
-export async function quickFixLimits(ports: StepModelPorts, job: Job): Promise<{ maxLines: number; maxFiles: number }> {
-  const run = await frozenRun(ports, job, (error) => console.error(`${job.workspace}/${job.ticket}: the workflow run cannot be read, so the quick fix's limits are the factory's settings:`, error));
-  return { maxLines: limitOf(ports, run, 'quick_fix_max_lines').value, maxFiles: limitOf(ports, run, 'quick_fix_max_files').value };
 }
 
 // An explicit empty path list overrides the factory setting.

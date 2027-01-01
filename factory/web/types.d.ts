@@ -1701,8 +1701,6 @@ interface WorkflowViewLimits {
   implementer_turn_limit_continues: number | null;
   review_max_turns: number | null;
   gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
-  quick_fix_max_lines: number | null;
-  quick_fix_max_files: number | null;
   tool_stall_minutes: number | null;
   technical_failure_retries: number;
 }
@@ -1814,7 +1812,7 @@ type WorkflowViewSelection =
     // These are the next job's settings. Unknown entries can be omitted.
     job_limits?: Record<
       | 'stalled_review_rounds' | 'stalled_gate_rounds' | 'implementer_max_turns' | 'implementer_turn_limit_continues' | 'review_max_turns' | 'gate_token_budget'
-      | 'quick_fix_max_lines' | 'quick_fix_max_files' | 'tool_stall_minutes',
+      | 'tool_stall_minutes',
       { value: number | { tokens_per_block: number; changed_lines_per_block: number }; from: WorkflowViewFrom; setting: string }
     >;
     // A job with Claude review set to every skips the Codex gate.

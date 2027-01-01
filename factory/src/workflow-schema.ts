@@ -2,7 +2,7 @@
 // The same input schemas generate workflows/workflow-v1.schema.json.
 // Job graph and binding checks also run in workflow-graph.ts.
 import { z } from 'zod';
-import { type CodexEffort, type Config, DEFAULT_QUICK_FIX_MAX_FILES, DEFAULT_QUICK_FIX_MAX_LINES, DEFAULT_TOOL_STALL_MIN, type ReviewEffort, type SourcedSetting } from './config.js';
+import { type CodexEffort, type Config, DEFAULT_TOOL_STALL_MIN, type ReviewEffort, type SourcedSetting } from './config.js';
 import { MAX_OWN_FILES, MAX_OWN_PATH, OWN_FILES_LIST, OWN_FILE_PATH, OWN_PATH_PATTERN, pathClash } from './own-files.js';
 import { MAX_REVISION_ROUNDS } from './registry.js';
 
@@ -291,9 +291,7 @@ const bindings = z.strictObject({
 // Even a diff with no changed lines gets one block.
 export const GATE_BUDGET_LINES = 2000;
 
-const quickFixSize = z.int().min(1).max(100_000);
-
-// Snapshots record resolved_limits in LIMIT_POLICIES order. The gate budget uses one source.
+// A claim records resolved_limits in LIMIT_POLICIES order. The gate budget uses one source.
 // Precedence is workspace, shared, explicit environment setting, template, then factory default.
 const limitPolicy = <S extends z.ZodType, C extends Partial<Config>>(policy: { validator: S; overlay?: S; setting: SourcedSetting; value: (config: C) => z.output<S> }) => policy;
 export const LIMIT_POLICIES = {
@@ -306,8 +304,6 @@ export const LIMIT_POLICIES = {
     validator: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }), setting: 'SF_GATE_MAX_TOKENS',
     value: (config: Pick<Config, 'gateMaxTokens'>) => ({ tokens_per_block: config.gateMaxTokens, changed_lines_per_block: GATE_BUDGET_LINES }),
   }),
-  quick_fix_max_lines: limitPolicy({ validator: quickFixSize, setting: 'SF_QUICK_FIX_MAX_LINES', value: (config: Partial<Pick<Config, 'quickFixMaxLines'>>) => config.quickFixMaxLines ?? DEFAULT_QUICK_FIX_MAX_LINES }),
-  quick_fix_max_files: limitPolicy({ validator: quickFixSize, setting: 'SF_QUICK_FIX_MAX_FILES', value: (config: Partial<Pick<Config, 'quickFixMaxFiles'>>) => config.quickFixMaxFiles ?? DEFAULT_QUICK_FIX_MAX_FILES }),
   // Zero disables watching for a command that stays open without a running process.
   tool_stall_minutes: limitPolicy({ validator: z.int().min(0).max(60), setting: 'SF_TOOL_STALL_MIN', value: (config: Pick<Config, 'toolStallMin'>) => config.toolStallMin ?? DEFAULT_TOOL_STALL_MIN }),
 };
@@ -322,10 +318,25 @@ export const limitSetting = (name: LimitName): SourcedSetting => RESOLUTION[name
 export const factoryLimit = <N extends LimitName>(name: N, config: LimitConfig): LimitValue<N> => RESOLUTION[name].value(config);
 export const declaredLimit = <N extends LimitName>(name: N, declared: { readonly [K in LimitName]?: LimitValue<K> | undefined }): LimitValue<N> | undefined => declared[name];
 
-const limitFields = (file: 'template' | 'overlay') => Object.fromEntries(LIMIT_NAMES.map((name) => {
+// A workflow file and a saved snapshot may hold these two beside the limits. They have no effect: the
+// merge drops them, and no claim freezes them.
+const quickFixSize = z.int().min(1).max(100_000);
+const INERT_LIMITS = { quick_fix_max_lines: quickFixSize, quick_fix_max_files: quickFixSize };
+type InertLimitName = keyof typeof INERT_LIMITS;
+export const INERT_LIMIT_NAMES = Object.keys(INERT_LIMITS) as readonly InertLimitName[];
+export const isInertLimit = (name: string): name is InertLimitName => Object.hasOwn(INERT_LIMITS, name);
+// Every name that a file or a snapshot may hold, in the order of the generated schema and of
+// resolved_limits.
+export type SavedLimitName = LimitName | InertLimitName;
+export const SAVED_LIMIT_NAMES: readonly SavedLimitName[] = LIMIT_NAMES.flatMap((name) => (name === 'tool_stall_minutes' ? [...INERT_LIMIT_NAMES, name] : [name]));
+
+const limitFields = (file: 'template' | 'overlay') => Object.fromEntries(SAVED_LIMIT_NAMES.map((name) => {
+  if (isInertLimit(name)) {
+    return [name, INERT_LIMITS[name].optional()];
+  }
   const { validator, overlay = validator } = LIMIT_POLICIES[name];
   return [name, (file === 'overlay' ? overlay : validator).optional()];
-})) as { [N in LimitName]: z.ZodOptional<(typeof LIMIT_POLICIES)[N]['validator']> };
+})) as { [N in LimitName]: z.ZodOptional<(typeof LIMIT_POLICIES)[N]['validator']> } & { [N in InertLimitName]: z.ZodOptional<typeof quickFixSize> };
 
 // Technical retries are per job phase. Zero disables them.
 // Omission leaves the default to technicalRetries instead of freezing a value.

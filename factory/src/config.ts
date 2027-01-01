@@ -14,8 +14,6 @@ import { snapshotSkillFile } from './skills.js';
 import type { TaskFixSession, TaskReview } from './task-file.js';
 
 export const DEFAULT_TOOL_STALL_MIN = 10;
-export const DEFAULT_QUICK_FIX_MAX_LINES = 30;
-export const DEFAULT_QUICK_FIX_MAX_FILES = 2;
 
 export interface Config {
   stateDir: string;
@@ -28,9 +26,6 @@ export interface Config {
   // Omitted uses DEFAULT_TOOL_STALL_MIN unless the workflow froze a limit.
   toolStallMin?: number;
   maxIterations: number;
-  // No setting changes these two, and no job reads them.
-  quickFixMaxLines: number;
-  quickFixMaxFiles: number;
   // Undefined uses the SDK's bundled executable.
   claudePath: string | undefined;
   sandbox: SandboxSettings | undefined;
@@ -535,8 +530,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     turnLimitContinues: countSetting(env, 'SF_TURN_LIMIT_CONTINUES', 1, 10),
     toolStallMin: countSetting(env, 'SF_TOOL_STALL_MIN', DEFAULT_TOOL_STALL_MIN, 60),
     maxIterations: positiveInteger(env, 'SF_MAX_ITERATIONS', 3),
-    quickFixMaxLines: DEFAULT_QUICK_FIX_MAX_LINES,
-    quickFixMaxFiles: DEFAULT_QUICK_FIX_MAX_FILES,
     claudePath,
     sandbox: sandboxSettings(env),
     model: env.SF_MODEL || undefined,

@@ -50,7 +50,6 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   restart_refused: 409,
   checkout_busy: 409, handover_refused: 409, handover_mismatch: 409, checkout_changing: 409, checkout_moved: 409,
   takeback_changed: 409, takeback_switch_failed: 409, branch_in_checkout: 409, not_pushed: 409, handed_over: 409, handover_interrupted: 409, ask_interrupted: 409,
-  quick_fix_unavailable: 409,
   screenshots_unconfirmable: 409,
   decision_batch_stale: 409,
   invalid_content: 400, invalid_ticket: 400, invalid_name: 400, workspace_invalid: 400,

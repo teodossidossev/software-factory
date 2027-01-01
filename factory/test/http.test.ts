@@ -87,8 +87,6 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     jira_plan_conflict: 409, jira_plan_missing: 409,
     checkout_busy: 409, handover_refused: 409, handover_mismatch: 409, checkout_changing: 409, checkout_moved: 409,
     takeback_changed: 409, takeback_switch_failed: 409, branch_in_checkout: 409, not_pushed: 409, handed_over: 409, handover_interrupted: 409, ask_interrupted: 409,
-    // SF-313-2: a quick fix on a job without a commit to measure the fix against.
-    quick_fix_unavailable: 409,
     // SF-388: a decision batch's answer whose proposals changed, or whose selector the run no longer holds.
     decision_batch_stale: 409,
     invalid_content: 400, invalid_ticket: 400, invalid_name: 400, workspace_invalid: 400, skill_not_installed: 400, invalid_request: 400,
@@ -130,8 +128,6 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
   assert.deepEqual([statusOf('no_suggestion'), statusOf('suggestion_changed')], [500, 500]);
   // The update gate's code is update.ts's.
   assert.equal(statusOf(UPDATE_IN_PROGRESS), 409);
-  // A quick fix without a commit to measure against is a conflict, not the fallback's 500.
-  assert.equal(statusOf('quick_fix_unavailable'), 409);
   // A Start refused by the rules budget is a conflict the user lifts.
   assert.equal(statusOf('rules_over_budget'), 409);
   // A Jira plan the user cannot write over, or cannot Refresh, is a conflict, not the fallback's 500.

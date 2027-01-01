@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gateDecision, gateLevel, type GateLevelInput, MAX_LIGHT_FILES, MAX_LIGHT_LINES, pathWords, SECURITY_WORDS } from '../src/gate-level.js';
 import type { FileChange } from '../src/jobs.js';
-import { quickFixDecision } from '../src/quick-fix.js';
 
 const change = (path: string, lines = 10, extra: Partial<FileChange> = {}): FileChange => ({
   path, status: 'modified', sensitive: 'no', scope: 'none', additions: lines, deletions: 0, ...extra,
@@ -84,11 +83,6 @@ test('a value the workflow states is named as the workflow\'s in its reason, mor
   assert.deepEqual(reasons(many, { ...db, stated: ['gate_level', 'gate_full_paths'] }), ['the workflow\'s gate_full_paths: db/a.sql, db/b.sql, db/c.sql, db/d.sql, db/e.sql and 2 more']);
   assert.deepEqual(reasons(many, db), ['SF_GATE_FULL_PATHS: db/a.sql, db/b.sql, db/c.sql, db/d.sql, db/e.sql and 2 more']);
   assert.deepEqual(reasons(['db/a.sql'], { fullPaths: ['db/**'], sensitivePaths: ['db/**'], stated: ['gate_level', 'gate_full_paths'] }), ['sensitive: db/a.sql', 'the workflow\'s gate_full_paths: db/a.sql']);
-  // A quick fix gives the same reasons.
-  const quick = (stated?: GateLevelInput['stated']): string[] => quickFixDecision({
-    delta: [{ path: 'db/a.sql', added: 1, deleted: 0, binary: false, submodule: false }], files: [change('db/a.sql')], mayTouch: [], sensitivePaths: [], ...db, stated, maxLines: 40, maxFiles: 3,
-  }).reasons;
-  assert.deepEqual([quick(['gate_full_paths']), quick()], [['the workflow\'s gate_full_paths: db/a.sql'], ['SF_GATE_FULL_PATHS: db/a.sql']]);
 });
 
 test('pathWords and SECURITY_WORDS: the words of a path, the hits and the misses', () => {

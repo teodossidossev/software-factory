@@ -722,6 +722,29 @@ test('lineEntries: simplify with its suggestions and saves; notes with their who
   assert.deepEqual(await lineEntries('null', 0, fakeContext()), []);
 });
 
+test('lineEntries: what an earlier release recorded of a quick fix: its prompt shows only the person\'s words, and each of its events is a note with its line', async () => {
+  // The prompt as that release wrote it, without `said`, so only the cut of the note leaves the words.
+  const words = 'Make the button blue.\n\nAnd its border too.';
+  const note = `This is a quick fix of the change the user has for review: make only the change asked above.
+It goes to MR preparation without a review round only while the change since the hand-over has at most 30 added plus deleted lines in at most 2 files, no binary file or submodule, no sensitive path (dependency manifests, lock files, build and CI configuration), no path the Task's may_touch names, no security-relevant path (auth, token, secret, session, sandbox and such words), no agents' instructions file (CLAUDE.md, AGENTS.md) and no path outside the Task's scope; otherwise the factory sends it through the full review loop.
+Run the fast checks of the files you touched (lint, type check, unit tests), not the whole test suite.
+Report those checks in ## Checks, each with its result.`;
+  for (const by of [{}, { by: 'user' }]) {
+    for (const prompt of [`${words}\n\n${note}`, factoryPrompt(`${words}\n\n${note}`, 'T-1', 2)]) {
+      assert.deepEqual(await one({ prompt, ...by }), { t: 'user', who: 'you', text: words, task_changed: false, k: '7', ts: TS, it: 2 });
+    }
+  }
+
+  const events: Array<[Record<string, unknown>, string]> = [
+    [{ action: 'asked', from: 'handed_over' }, 'quick fix asked (from handed_over)'],
+    [{ action: 'quick', files: 1, lines: 3 }, 'quick fix: 1 file, 3 lines since the hand-over; no review, on to MR preparation'],
+    [{ action: 'full', files: 1, lines: 31, reasons: ['size: 31 lines', 'sensitive: package.json'] }, 'quick fix goes through the full loop: size: 31 lines; sensitive: package.json'],
+  ];
+  for (const [fields, text] of events) {
+    assert.deepEqual(await one({ type: 'quick_fix', ...fields }), { t: 'note', who: 'factory', text, k: '7', ts: TS, it: 2 }, text);
+  }
+});
+
 test('lineEntries (SF-750): what the factory notes for itself carries service true, the prompt after a hung command false, and what the reader has to see no mark', async () => {
   const mark = async (record: Record<string, unknown>, files?: Files): Promise<unknown> => {
     const entry = await one(record, files);

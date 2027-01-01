@@ -71,7 +71,7 @@ const ITERATIONS = [
 
 // A delivery (src/dashboard-delivery.ts DeliveryView): manual, the tests passed at PASSED_AT.
 function delivery(extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return { auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: PASSED_AT, conflict_files: [], steps: [], evidence: { tests: 'passed', e2e: 'not_required' }, ...extra };
+  return { auto_land: false, update_pending: false, merged_outside_factory: false, mode: 'manual', reason: null, test_passed_at: PASSED_AT, conflict_files: [], steps: [], evidence: { tests: 'passed', e2e: 'not_required' }, ...extra };
 }
 
 interface MrPage {
@@ -1023,6 +1023,32 @@ test('mr page: an archived run\'s merge request opens at #archive/<ws>/<ticket>/
   shown.querySelector('[data-back]')!.click();
   await page.flush();
   assert.deepEqual([shown.hidden, page.location.hash], [true, '#board']);
+});
+
+test('mr page: the landing card says "Merged outside the factory" for a merge that the factory did not make, archived with and without a running update and live, with the place and both sentences at the step; else the factory landed it', async () => {
+  const NO_CHECK = 'The factory has no record that it merged this itself. Its records hold no check before that.';
+  const landed = (outside: boolean, update: boolean): Record<string, unknown> => delivery({
+    auto_land: true, mode: 'automatic', update_pending: update, merged_outside_factory: outside,
+    steps: [outside ? { label: 'Merged on GitHub', state: 'done', detail: NO_CHECK } : { label: 'Merged after the checks passed', state: 'done', detail: null }, { label: 'Archive the job and its Task', state: 'done', detail: null }],
+  });
+  const shownIn = (page: Page): unknown[] => {
+    const step = page.$('landingRail').querySelector('li')!;
+    return [page.$('mrLanding').querySelector('h3')!.textContent, step.querySelector('b')!.textContent, step.querySelector('.rdetail')?.textContent];
+  };
+  const outside = ['Merged outside the factory', 'Merged on GitHub', NO_CHECK];
+  for (const [merged, update, expected] of [
+    [true, false, outside], [true, true, outside], [false, false, ['The factory landed it on its own', 'Merged after the checks passed', undefined]],
+  ] as const) {
+    const page = await loadPage(STATIC_DIR, (asked) => (asked === 'api/jobs' ? { jobs: [] } : asked === archivePath(RUN) ? { ...archivedMerge(), delivery: landed(merged, update) } : undefined));
+    page.location.hash = archiveHash(RUN);
+    page.document.dispatch('DOMContentLoaded');
+    await page.flush();
+    assert.deepEqual(shownIn(page), expected, JSON.stringify([merged, update]));
+    assert.equal(page.$('mrLanding').textContent.includes('still updating its install'), update);
+  }
+  const merged = job('T-1', 'pushed', { mr: { host: 'github', number: 7, url: URL_1, state: 'merged' } });
+  const live = await openMr(merged, PUSHED_VIEW, { extra: { delivery: landed(true, false) } });
+  assert.deepEqual(shownIn(live.page), outside);
 });
 
 // ---------- The messages of an archived run ----------

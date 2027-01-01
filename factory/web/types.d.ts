@@ -581,6 +581,8 @@ interface DeliveryView {
   auto_land: boolean;
   // The landing has an unfinished install update.
   update_pending: boolean;
+  // True only when the view has steps and the log shows a merge that the factory did not make.
+  merged_outside_factory: boolean;
   mode: 'manual' | 'automatic';
   reason: string | null;
   // End time of the test pass that proves delivery. Reuse keeps the original pass's time.

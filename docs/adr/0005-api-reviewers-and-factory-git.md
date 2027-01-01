@@ -380,3 +380,20 @@ several rounds.
 - **Nits stay out of it**: nobody searches for the other places of a nit.
 - The steps of a workspace's own and the last review stay as they are, because they see neither the Report
   nor the ledger.
+
+## Amendment 2027-01-01 (SF-755): the rest of Quick fix goes in four parts
+
+The user's yes of that day to taking out what the amendment of 2026-12-30 left for later. Each part lands on
+its own, one after the other, and the factory works after each.
+
+1. **The command.** `sf quickfix` goes, with the tests that start a quick fix. Nothing starts one any more. One that
+   was asked for before ends as it began, with the exception from the reviews.
+2. **The engine.** What carries a quick fix out goes, and the exception with it. A request that still waits with the
+   old mark counts as a message. A job that still has the mark takes the whole round.
+3. **The two limits in the settings.** They have no effect any more. A settings file or a saved job that names them
+   still loads.
+4. **What is left** of it in the data of the tests and in the documents.
+
+A document changes with the part that makes it wrong. What `docs/SECURITY.md` and `docs/guide/trust-model.md` say
+about the exception goes with the second part, and the rows of the two limits go with the third. Until then these
+places may still name the command.

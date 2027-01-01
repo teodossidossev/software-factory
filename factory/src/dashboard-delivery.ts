@@ -8,6 +8,7 @@ import { changeProof, commandProved } from './execution/auto-land-evidence.js';
 import { type LandingRecord, landingId, LANDED_CODE, type listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import type { DashboardSetup } from './dashboard.js';
 import type { Job, JobState, JobStore } from './jobs.js';
+import { mergeTime } from './merge-time.js';
 import { deliveryEvidence } from './ready-to-test.js';
 import type { Workspace } from './registry.js';
 import { commandClassic, readCommandAttempt } from './review-result-store.js';
@@ -27,6 +28,8 @@ export interface LandingStep {
 export interface DeliveryView {
   auto_land: boolean;
   update_pending: boolean;
+  // True only when the view has steps and the log shows a merge that the factory did not make.
+  merged_outside_factory: boolean;
   mode: 'manual' | 'automatic';
   reason: string | null;
   test_passed_at: string | null;
@@ -56,13 +59,41 @@ interface LogFacts {
   base: { method: 'rebase' | 'merge'; state: 'current' | 'done' | 'failed'; landing_id: string | null; conflict_files: string[] } | null;
   conflicted: string[];
   mergeCheck: string | null;
+  // The log has a merged_on_target mark.
   merged: boolean;
+  checks: LoggedCheck[];
+  // The factory's own merge with the last check above it in the log.
+  factoryMerge: { check: LoggedCheck | undefined } | null;
+  // The events that found the change merged, in log order. They count when factoryMerge is null.
+  found: FoundMerge[];
+}
+
+// Moments in milliseconds, null for a missing or invalid time. The outcome is null when it is no text.
+interface LoggedCheck { at: number | null; outcome: string | null }
+interface FoundMerge { at: number | null; place: string; mergedAt: number | null }
+
+const moment = (value: unknown): number | null => {
+  const at = Date.parse(mergeTime(value) ?? '');
+  return Number.isFinite(at) ? at : null;
+};
+
+// A mark with `how` hand or base, or without it, which means base (job-events.ts), names its target.
+function mergePlace(record: Record<string, unknown>): string {
+  const how = record.type === 'merge_request' ? 'host' : record.how;
+  if (how === 'user') {
+    return 'Marked as merged';
+  }
+  if (how === 'host') {
+    const host = record.type === 'merge_request' ? record.host : record.mr_host;
+    return `Merged on ${host === 'github' ? 'GitHub' : host === 'gitlab' ? 'GitLab' : 'the host'}`;
+  }
+  return typeof record.target === 'string' && record.target !== '' ? `Merged into ${record.target} outside the factory` : 'Merged outside the factory';
 }
 
 function logFacts(text: string, landing: string | null): LogFacts {
-  const facts: LogFacts = { base: null, conflicted: [], mergeCheck: null, merged: false };
+  const facts: LogFacts = { base: null, conflicted: [], mergeCheck: null, merged: false, checks: [], factoryMerge: null, found: [] };
   for (const line of text.split('\n')) {
-    if (!/"type":"(?:base_preparation|merge_checked|merged_on_target)"/u.test(line)) {
+    if (!/"type":"(?:base_preparation|merge_checked|merged_on_target|merge_request)"/u.test(line)) {
       continue;
     }
     let record: Record<string, unknown>;
@@ -81,13 +112,51 @@ function logFacts(text: string, landing: string | null): LogFacts {
       for (const file of files.filter((each) => !facts.conflicted.includes(each))) {
         facts.conflicted.push(file);
       }
-    } else if (record.type === 'merge_checked' && typeof record.outcome === 'string') {
-      facts.mergeCheck = record.outcome;
-    } else if (record.type === 'merged_on_target') {
-      facts.merged = true;
+    } else if (record.type === 'merge_checked') {
+      const outcome = typeof record.outcome === 'string' ? record.outcome : null;
+      facts.mergeCheck = outcome ?? facts.mergeCheck;
+      facts.checks.push({ at: moment(record.ts), outcome });
+    } else if (record.type === 'merge_request' && record.action === 'merged') {
+      facts.factoryMerge ??= { check: facts.checks.at(-1) };
+    } else if (record.type === 'merged_on_target' || (record.type === 'merge_request' && record.mr_state === 'merged')) {
+      facts.merged ||= record.type === 'merged_on_target';
+      facts.found.push({ at: moment(record.ts), place: mergePlace(record), mergedAt: moment(record.merged_at) });
     }
   }
   return facts;
+}
+
+const CHECK_SENTENCES: ReadonlyMap<string | null, string> = new Map([
+  ['passed', 'Its last check before that passed, on the change as it was then.'], ['failed', 'Its last check before that failed.'],
+  ['conflict', 'Its last check before that found a conflict.'], ['timed_out', 'Its last check before that timed out.'], ['aborted', 'Its last check before that was stopped.'],
+]);
+
+// What the last check gave that had ended by the moment of the merge. Of equal moments the later
+// entry counts. A check without a valid time is left out.
+function checkBefore(checks: readonly LoggedCheck[], mergedAt: number): string {
+  let last: { at: number; outcome: string | null } | undefined;
+  for (const { at, outcome } of checks) {
+    if (at !== null && at <= mergedAt && (last === undefined || at >= last.at)) {
+      last = { at, outcome };
+    }
+  }
+  return last === undefined ? 'Its records hold no check before that.' : CHECK_SENTENCES.get(last.outcome) ?? 'The result of its last check before that is unknown.';
+}
+
+// The step of a merged job. Of several marks of a merge outside the factory the earliest counts,
+// then the order of the log, so a later discovery does not replace what was found first.
+function mergeStep(job: Job, facts: LogFacts): { label: string; detail: string | null; outside: boolean } {
+  if (facts.factoryMerge !== null) {
+    return { label: facts.factoryMerge.check?.outcome === 'passed' ? 'Merged after the checks passed' : 'Merged by the factory', detail: null, outside: false };
+  }
+  const found = facts.found.toSorted((one, other) => (one.at ?? Number.MAX_VALUE) - (other.at ?? Number.MAX_VALUE));
+  const first = found[0];
+  if (first === undefined) {
+    return { label: 'Merged', detail: null, outside: false };
+  }
+  const mergedAt = moment(job.mr?.merged_at) ?? found.find((each) => each.mergedAt !== null)?.mergedAt ?? null;
+  const detail = ['The factory has no record that it merged this itself.', ...(mergedAt === null ? [] : [checkBefore(facts.checks, mergedAt)])].join(' ');
+  return { label: first.place, detail, outside: true };
 }
 
 // An unreadable check record still requires proof. The classic flag means a separate check
@@ -265,7 +334,9 @@ const TEST_STEPS: Readonly<Record<CheckProof, { label: string; detail: string | 
   missing: { label: 'No proved test pass', detail: 'No passing test run proves the change as it is now.' },
 };
 
-function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: LogFacts; record: LandingRecord | undefined; recovering: boolean }): LandingStep[] {
+const NO_STEPS: Pick<DeliveryView, 'steps' | 'merged_outside_factory'> = { steps: [], merged_outside_factory: false };
+
+function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: LogFacts; record: LandingRecord | undefined; recovering: boolean }): Pick<DeliveryView, 'steps' | 'merged_outside_factory'> {
   const { facts, record } = input;
   const base = facts.base;
   const merging = base?.method === 'merge';
@@ -274,13 +345,13 @@ function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: Log
   const next = !input.recovering ? '.' : conflicts > 0 ? '; the agent resolves them in the stream.' : '; the agent takes it up in the stream.';
   const baseDetail = base?.state !== 'failed' ? null : `${job.base} moved on while the job ran. The ${merging ? 'merge' : 'rebase'} ${stopped}${next}`;
   const archived = record?.archive_dir !== null && record?.archive_dir !== undefined;
-  const merged = archived || facts.merged || job.mr?.state === 'merged';
-  const pushed = merged || (job.state === 'pushed' && job.mr !== null);
+  const merge = archived || facts.merged || job.mr?.state === 'merged' ? mergeStep(job, facts) : null;
+  const pushed = merge !== null || (job.state === 'pushed' && job.mr !== null);
   const result = record?.result ?? null;
   const updated = result !== null && UPDATED_CODES.includes(result.code);
   const updateFailed = result !== null && archived && !updated && (UPDATE_FAILED_CODES.includes(result.code) || record?.status === 'finished');
   const released = record?.status === 'finished' && !archived && result !== null && result.code !== 'recovery';
-  return rail([
+  const shown = rail([
     { ...TEST_STEPS[input.tests], done: input.tests !== 'missing', alone: true },
     { label: 'The merge request text is written', done: input.mrText },
     { label: merging ? `Merge ${job.base} into the branch` : `Rebase on ${job.base}`, done: base === null ? job.prepared_commit !== null : base.state !== 'failed', failed: base?.state === 'failed' && !input.recovering, detail: baseDetail },
@@ -288,8 +359,8 @@ function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: Log
       label: 'Push the branch and open the merge request', done: pushed, failed: released && !pushed, detail: released && !pushed ? result.reason
         : !pushed && record === undefined ? 'Waits for the landing slot.' : null,
     },
-    {
-      label: 'Merge when the checks pass', done: merged, failed: released && pushed,
+    merge !== null ? { label: merge.label, done: true, detail: merge.detail } : {
+      label: 'Merge when the checks pass', done: false, failed: released && pushed,
       detail: released && pushed ? result.reason : record?.status === 'retry_wait' ? `The merge check ${facts.mergeCheck === 'timed_out' ? 'timed out' : 'failed'}; it runs once more on a calm machine.` : null,
     },
     { label: 'Archive the job and its Task', done: archived },
@@ -298,6 +369,7 @@ function steps(job: Job, input: { tests: CheckProof; mrText: boolean; facts: Log
       detail: updateProgress(record, updated, updateFailed ? result.reason : null),
     }] : []),
   ]);
+  return { steps: shown, merged_outside_factory: merge?.outside === true };
 }
 
 const UPDATE_PHASES: ReadonlyArray<{ word: string; steps: (name: string) => boolean; last: (name: string) => boolean }> = [
@@ -354,7 +426,7 @@ export async function deliveryView(jobs: JobStore, job: Job, setup: DeliverySetu
     auto_land: autoLand,
     update_pending: record !== undefined && record.archive_dir !== null && record.status !== 'finished' && withUpdate(record),
     mode, reason, test_passed_at: proof.test_passed_at, conflict_files: facts.conflicted,
-    steps: mode === 'automatic' ? steps(job, { tests: proof.evidence.tests, mrText: read.mrText, facts, record: owning || recovering ? record : undefined, recovering }) : [],
+    ...(mode === 'automatic' ? steps(job, { tests: proof.evidence.tests, mrText: read.mrText, facts, record: owning || recovering ? record : undefined, recovering }) : NO_STEPS),
     evidence: proof.evidence,
   };
 }
@@ -370,7 +442,7 @@ export async function archivedDelivery(jobs: JobStore, job: Job, read: { events:
     update_pending: record !== undefined && record.status !== 'finished' && withUpdate(record),
     mode: record === undefined ? 'manual' : 'automatic',
     reason: null, test_passed_at: proof.test_passed_at, conflict_files: facts.conflicted,
-    steps: record === undefined ? [] : steps(job, { tests: proof.evidence.tests, mrText: read.mrText, facts, record, recovering: false }),
+    ...(record === undefined ? NO_STEPS : steps(job, { tests: proof.evidence.tests, mrText: read.mrText, facts, record, recovering: false })),
     evidence: proof.evidence,
   };
 }

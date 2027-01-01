@@ -365,13 +365,13 @@ const STOP_FINDINGS: StopFindings = {
 };
 
 const MANUAL_DELIVERY: DeliveryView = {
-  auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: at('10:11'), conflict_files: [], steps: [],
+  auto_land: false, update_pending: false, merged_outside_factory: false, mode: 'manual', reason: null, test_passed_at: at('10:11'), conflict_files: [], steps: [],
   evidence: { tests: 'passed', e2e: 'not_required' },
 };
 const LANDING_CONFLICTS = ['factory/src/execution/auto-land.ts', 'factory/web/job-screens.ts'];
 const LANDING_STEP = (label: string, state: LandingStep['state'], detail: string | null = null): LandingStep => ({ label, state, detail });
 const LANDING_DELIVERY: DeliveryView = {
-  auto_land: true, update_pending: false, mode: 'automatic', reason: null, test_passed_at: at('16:35', '2026-12-09'), conflict_files: LANDING_CONFLICTS,
+  auto_land: true, update_pending: false, merged_outside_factory: false, mode: 'automatic', reason: null, test_passed_at: at('16:35', '2026-12-09'), conflict_files: LANDING_CONFLICTS,
   evidence: { tests: 'passed', e2e: 'not_required' },
   steps: [
     LANDING_STEP('Tests passed', 'done'), LANDING_STEP('The merge request text is written', 'done'),
@@ -385,7 +385,7 @@ const ARCHIVED_DELIVERY: DeliveryView = {
   ...LANDING_DELIVERY, conflict_files: [],
   steps: [
     LANDING_STEP('Tests passed', 'done'), LANDING_STEP('The merge request text is written', 'done'), LANDING_STEP('Rebase on main', 'done'),
-    LANDING_STEP('Push the branch and open the merge request', 'done'), LANDING_STEP('Merge when the checks pass', 'done'),
+    LANDING_STEP('Push the branch and open the merge request', 'done'), LANDING_STEP('Merged after the checks passed', 'done'),
     LANDING_STEP('Archive the job and its Task', 'done'), LANDING_STEP('Factory updated', 'done', 'Pull, build, restart and the smoke test.'),
   ],
 };

@@ -4827,7 +4827,7 @@ test('dashboard: the detail\'s delivery: manual with the current exclusion over 
   const deliveryOf = async (one: Job, mrText = false): Promise<DeliveryView> => deliveryView(jobs, one, setup, {
     events: await readFile(jobs.eventsPath('app', one.ticket), 'utf8'), landings: await listLandings(state), mrText,
   });
-  const manual = { auto_land: true, update_pending: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: [], steps: [], evidence: { tests: 'not_required', e2e: 'not_required' } };
+  const manual = { auto_land: true, update_pending: false, merged_outside_factory: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: [], steps: [], evidence: { tests: 'not_required', e2e: 'not_required' } };
   // A stale exclusion of an earlier pass is not the reason: the current eligibility is.
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:00.000Z', iteration: 1, type: 'landing_exclusion', created_at: job.created_at, landing_id: null, detail: 'This branch was pushed from your IDE checkout.' });
   const ready = { ...job, state: 'ready_for_human_review' as const, prepared_commit: null };
@@ -4884,12 +4884,14 @@ test('dashboard: the detail\'s delivery: manual with the current exclusion over 
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:30.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'done', landing_id: landingId(owning.key), conflict_files: [] });
   // A later preparation of another landing sets neither the step nor the files.
   await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:45.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'failed', landing_id: 'e'.repeat(64), conflict_files: ['late.ts'] });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:40:00.000Z', iteration: 1, type: 'merge_checked', base_commit: null, outcome: 'passed', duration_ms: 1 });
+  await jobs.appendEvent('app', 'T-1', mergeMark('2026-11-01T10:41:00.000Z'));
   const archived = { ...owning, status: 'planner_wait' as const, archive_dir: 'jobs/app/T-1.20261101T110000Z' };
   await writeLanding(state, landingId(owning.key), archived);
   view = await deliveryOf(landing, true);
   assert.deepEqual([view.mode, view.update_pending, view.conflict_files], ['automatic', false, ['a.ts', 'b c.ts', 'x.ts']]);
   const landed = later(
-    ['Merge main into the branch', 'done', null], ['Push the branch and open the merge request', 'done', null], ['Merge when the checks pass', 'done', null],
+    ['Merge main into the branch', 'done', null], ['Push the branch and open the merge request', 'done', null], ['Merged after the checks passed', 'done', null],
     ['Archive the job and its Task', 'done', null],
   );
   assert.deepEqual(railOf(view).slice(2), landed);
@@ -4898,6 +4900,130 @@ test('dashboard: the detail\'s delivery: manual with the current exclusion over 
   view = await deliveryOf(landing, true);
   assert.equal(view.update_pending, true);
   assert.deepEqual(railOf(view).slice(2), [...landed, ['Update the factory', 'current', 'Pull running, build waiting, restart waiting, smoke test waiting.']]);
+});
+
+const NO_RECORD = 'The factory has no record that it merged this itself.';
+const PASSED_BEFORE = `${NO_RECORD} Its last check before that passed, on the change as it was then.`;
+const FAILED_BEFORE = `${NO_RECORD} Its last check before that failed.`;
+const NO_CHECK_BEFORE = `${NO_RECORD} Its records hold no check before that.`;
+const november = (time: string): string => `2026-11-01T${time}:00.000Z`;
+const checkedAt = (time: string, outcome: unknown = 'passed'): Record<string, unknown> => ({ ts: november(time), iteration: 1, type: 'merge_checked', base_commit: null, outcome, duration_ms: 1 });
+const markAt = (time: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ ts: november(time), iteration: 1, type: 'merged_on_target', commit: null, target: 'main', ...extra });
+const foundAt = (time: string, extra: Record<string, unknown> = {}): Record<string, unknown> =>
+  ({ ts: november(time), iteration: 1, type: 'merge_request', action: 'updated', host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', mr_state: 'merged', ...extra });
+// Reads the merge step of an archived landing whose log holds the given events, and whether the view
+// says that somebody outside the factory merged. request: the job's merge request.
+async function mergeSteps(name: string) {
+  const { jobs, job } = await fixture(name);
+  return async (events: Array<Record<string, unknown>>, request: Job['mr'] = null): Promise<[string, string, string | null, boolean]> => {
+    const landed: Job = { ...job, state: 'pushed', prepared_commit: 'a'.repeat(40), mr: request };
+    const view = await archivedDelivery(jobs, landed, {
+      events: events.map((event) => `${JSON.stringify(event)}\n`).join(''), record: landingOfRun(landed, 'finished', { archive_dir: 'jobs/app/T-1.20261101T130000Z', result: { code: 'landed', reason: 'Merged and archived.' } }), mrText: true,
+    });
+    assert.equal(view.steps.length, 6);
+    return [...railOf(view)[4]!, view.merged_outside_factory];
+  };
+}
+const requestOf = (extra: Partial<NonNullable<Job['mr']>> = {}): NonNullable<Job['mr']> => ({ host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', state: 'merged', ...extra });
+
+test('dashboard: the merge step of a job that the factory merged names a pass of the last check before it, and no check otherwise; a log without a merge says only that it is merged', async () => {
+  const stepOf = await mergeSteps('dash-merge-step-factory');
+  const merge = mergeMark(november('12:00')) as unknown as Record<string, unknown>;
+  const passed = ['Merged after the checks passed', 'done', null, false];
+  const plain = ['Merged by the factory', 'done', null, false];
+  const cases: Array<[string, Array<Record<string, unknown>>, unknown[]]> = [
+    ['a pass', [checkedAt('11:50'), merge], passed],
+    ['a failure, then a pass', [checkedAt('11:40', 'failed'), checkedAt('11:50'), merge], passed],
+    ['no check', [merge], plain],
+    ['a pass, then a failure', [checkedAt('11:40'), checkedAt('11:50', 'failed'), merge], plain],
+    ['a pass after the merge only', [merge, checkedAt('12:10')], plain],
+    ['a pass, then a check without a usable outcome', [checkedAt('11:40'), checkedAt('11:50', null), merge], plain],
+    ['what comes after the merge changes nothing', [checkedAt('11:50'), merge, checkedAt('12:10', 'failed'), markAt('12:20', { how: 'hand' })], passed],
+    ['a mark of an earlier time does not take the merge from the factory', [markAt('11:00', { how: 'hand' }), checkedAt('11:50'), merge], passed],
+    ['the log names no merge', [checkedAt('11:50'), foundAt('11:55', { mr_state: 'open' })], ['Merged', 'done', null, false]],
+  ];
+  for (const [name, events, expected] of cases) {
+    assert.deepEqual(await stepOf(events, requestOf()), expected, name);
+  }
+});
+
+test('dashboard: the merge step of a job merged outside the factory says where the log found the merge and what the last check before it gave', async () => {
+  const stepOf = await mergeSteps('dash-merge-step-outside');
+  const merged_at = november('12:00');
+  // Where it was merged, from the event alone.
+  const open = requestOf({ state: 'open' });
+  const places: Array<[string, Record<string, unknown>, Job['mr'], string]> = [
+    ['a request on GitHub', foundAt('12:10', { merged_at }), requestOf(), 'Merged on GitHub'],
+    ['a request on GitLab', foundAt('12:10', { merged_at, host: 'gitlab' }), null, 'Merged on GitLab'],
+    ['a mark of the host without a recorded request', markAt('12:10', { how: 'host', mr_host: 'gitlab', merged_at }), null, 'Merged on GitLab'],
+    ['a mark of the host without its name', markAt('12:10', { how: 'host', merged_at }), requestOf(), 'Merged on the host'],
+    ['by hand with an open request', markAt('12:10', { how: 'hand', merged_at }), open, 'Merged into main outside the factory'],
+    ['in the base', markAt('12:10', { how: 'base', merged_at }), null, 'Merged into main outside the factory'],
+    ['without how, on release', markAt('12:10', { target: 'release', merged_at }), null, 'Merged into release outside the factory'],
+    ['marked by the user', markAt('12:10', { how: 'user', merged_at }), null, 'Marked as merged'],
+  ];
+  for (const [name, event, request, label] of places) {
+    assert.deepEqual(await stepOf([checkedAt('11:50'), event], request), [label, 'done', PASSED_BEFORE, true], name);
+  }
+  // A merge whose time nobody knows: no check is named, also not one that ended before it was found.
+  for (const extra of [{}, { merged_at: 'yesterday' }, { merged_at: '2026-02-30T12:00:00Z' }]) {
+    assert.deepEqual(await stepOf([checkedAt('11:50'), foundAt('12:10', extra)], requestOf()), ['Merged on GitHub', 'done', NO_RECORD, true], JSON.stringify(extra));
+  }
+  // What the check gave. Only a log without an eligible check says that there is none.
+  const outcomes: Array<[unknown, string]> = [
+    ['passed', 'Its last check before that passed, on the change as it was then.'], ['failed', 'Its last check before that failed.'], ['conflict', 'Its last check before that found a conflict.'],
+    ['timed_out', 'Its last check before that timed out.'], ['aborted', 'Its last check before that was stopped.'],
+    ['skipped', 'The result of its last check before that is unknown.'], [null, 'The result of its last check before that is unknown.'], ['toString', 'The result of its last check before that is unknown.'],
+  ];
+  const found = foundAt('12:10', { merged_at });
+  const detailOf = async (events: Array<Record<string, unknown>>, request: Job['mr'] = requestOf()): Promise<string | null> => (await stepOf(events, request))[2];
+  for (const [outcome, sentence] of outcomes) {
+    assert.equal(await detailOf([checkedAt('11:40'), checkedAt('11:50', outcome), found]), `${NO_RECORD} ${sentence}`, String(outcome));
+  }
+  assert.equal(await detailOf([found]), NO_CHECK_BEFORE);
+
+  // A check counts when it had ended by the moment of the merge, whatever offset names it.
+  assert.equal(await detailOf([checkedAt('12:05'), found, checkedAt('12:20', 'failed')]), NO_CHECK_BEFORE);
+  assert.equal(await detailOf([checkedAt('11:50'), checkedAt('12:05', 'failed'), found, checkedAt('12:20', 'failed')]), PASSED_BEFORE);
+  for (const same of ['2026-11-01T10:00:00-02:00', '2026-11-01T14:00:00+02:00']) {
+    assert.equal(await detailOf([checkedAt('12:00'), foundAt('12:10', { merged_at: same })]), PASSED_BEFORE, same);
+    assert.equal(await detailOf([checkedAt('12:01'), foundAt('12:10', { merged_at: same })]), NO_CHECK_BEFORE, same);
+  }
+  assert.equal(await detailOf([checkedAt('11:50'), { ...checkedAt('12:00', 'failed'), ts: 'noon' }, found]), PASSED_BEFORE);
+  // The one that ended last, whatever its place in the log; of the same moment, the later entry.
+  assert.equal(await detailOf([checkedAt('11:50', 'failed'), checkedAt('11:40'), found]), FAILED_BEFORE);
+  assert.equal(await detailOf([checkedAt('11:50', 'failed'), checkedAt('11:50'), found]), PASSED_BEFORE);
+});
+
+test('dashboard: of several marks of a merge outside the factory the earliest names the place, and the time is the job\'s request\'s, else the earliest mark\'s that has one', async () => {
+  const stepOf = await mergeSteps('dash-merge-step-marks');
+  const label = 'Merged into release outside the factory';
+  const checks = [checkedAt('11:20'), checkedAt('11:40', 'failed')];
+  const hand = { how: 'hand', target: 'release' };
+  const host = markAt('12:00', { how: 'host', mr_host: 'gitlab', merged_at: november('11:30') });
+  const user = markAt('12:00', { how: 'user', merged_at: november('11:50') });
+  for (const marks of [[markAt('12:00', hand), host, user], [host, user, markAt('11:55', hand)]]) {
+    assert.deepEqual(await stepOf([...checks, ...marks]), [label, 'done', PASSED_BEFORE, true]);
+    assert.deepEqual(await stepOf([...checks, ...marks], requestOf({ merged_at: november('11:45') })), [label, 'done', FAILED_BEFORE, true]);
+  }
+});
+
+test('dashboard: a live landing says that it was merged outside the factory once it is merged; a view without steps never does', async () => {
+  const { state, jobs, job } = await fixture('dash-merge-step-live');
+  const workspace: Workspace = { name: 'app', readCheckout: state, workCheckout: state, autoLand: true };
+  const landing: Job = { ...job, state: 'pushed', prepared_commit: 'a'.repeat(40), mr: requestOf({ state: 'open' }) };
+  const owning = landingOfRun(landing, 'pending');
+  await writeLanding(state, landingId(owning.key), owning);
+  const viewOf = async (one: Job, events: Array<Record<string, unknown>>): Promise<DeliveryView> => deliveryView(jobs, one, { deliveryWorkspace: async () => workspace, dependencyStates: async () => [] }, {
+    events: events.map((event) => `${JSON.stringify(event)}\n`).join(''), landings: await listLandings(state), mrText: true,
+  });
+  const open = await viewOf(landing, [checkedAt('11:50')]);
+  assert.deepEqual([open.mode, railOf(open)[4], open.merged_outside_factory], ['automatic', ['Merge when the checks pass', 'current', null], false]);
+  const found = [checkedAt('11:50'), foundAt('12:10', { merged_at: november('12:00') })];
+  const merged = await viewOf({ ...landing, mr: requestOf() }, found);
+  assert.deepEqual([merged.mode, railOf(merged)[4], merged.merged_outside_factory], ['automatic', ['Merged on GitHub', 'done', PASSED_BEFORE], true]);
+  const byHand = await archivedDelivery(jobs, { ...landing, mr: requestOf() }, { events: found.map((event) => `${JSON.stringify(event)}\n`).join(''), record: undefined, mrText: true });
+  assert.deepEqual([byHand.mode, byHand.steps, byHand.merged_outside_factory], ['manual', [], false]);
 });
 
 test('dashboard: the delivery\'s proof: tests and e2e not required without a command or a record, missing without a proved pass; a pass proved on the reviewed tree with its end, on a proved reuse the original pass\'s end', async () => {
@@ -5111,7 +5237,7 @@ test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers
     const view = byHand.body as ArchivedMrView;
     assert.deepEqual({ ...view, delivery: { ...view.delivery, evidence: null } }, {
       workspace: 'app', ticket: 'T-7', created_at: run, branch: 'T-7-landed', base: 'main', notes: '', text: 'feat(T-7): Land it\n\n## What\nIt lands.\n', mr,
-      delivery: { auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: ['x.ts'], steps: [], evidence: null },
+      delivery: { auto_land: false, update_pending: false, merged_outside_factory: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: ['x.ts'], steps: [], evidence: null },
     });
     // The automatic landing of the run, matched by its archive_dir, of the version whose landings updated the factory: the update pending, then done, then failed.
     const record = landingOfRun(landed, 'updating', { archive_dir: `jobs/app/${name}`, mr: { host: 'github', number: 9, url: mr.url }, update_started_at: run });

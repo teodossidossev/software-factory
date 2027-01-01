@@ -6,7 +6,7 @@ const LANDING_REFRESH_MS = 5_000;
 
 // Missing delivery data falls back to manual mode.
 const NO_DELIVERY: DeliveryView = {
-  auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: [], steps: [], evidence: { tests: 'not_required', e2e: 'not_required' },
+  auto_land: false, update_pending: false, merged_outside_factory: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: [], steps: [], evidence: { tests: 'not_required', e2e: 'not_required' },
 };
 const deliveryOf = (detail: JobDetail): DeliveryView => detail.delivery ?? NO_DELIVERY;
 
@@ -416,7 +416,8 @@ function landingRail(delivery: DeliveryView): HTMLElement[] {
 
 function landingCard(delivery: DeliveryView, live: boolean): HTMLElement {
   const automatic = delivery.steps.length > 0;
-  const card = mrCard(live ? 'The factory lands it on its own' : automatic ? 'The factory landed it on its own' : 'Landed by hand', ...(automatic ? landingRail(delivery) : []));
+  const title = delivery.merged_outside_factory ? 'Merged outside the factory' : live ? 'The factory lands it on its own' : automatic ? 'The factory landed it on its own' : 'Landed by hand';
+  const card = mrCard(title, ...(automatic ? landingRail(delivery) : []));
   card.id = 'mrLanding';
   if (live) {
     card.append(el('p', 'hint', 'This workspace lands its own jobs. To stop it, use Stop in the Job menu.'));

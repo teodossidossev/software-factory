@@ -280,6 +280,17 @@ test('the prompt says what may change in each of the three cases, where the answ
       assert.match(waits, words);
     }
   }
+  // Nothing is added to what is protected, said on the line that says what is protected.
+  const own = /A clarification gets an item of its own in the list, or a paragraph of its own with a blank line above and below it and no indentation\./;
+  const nothing = /, neither a new one nor one from elsewhere in the Task: none nested in it, none above or below it that goes on with it, indented or not, and none right under it but the next item of its list\. /;
+  for (const [prompt, where, units] of [
+    [planner, /^- The protected lines may not change, also not with a decision\./, / Add no line to a protected item, paragraph or block/],
+    [other, /^- The protected lines may not change: /, / Add no line to an item, a paragraph or a block of a decisions section, or to one anywhere in the Task that names an approval, a waiver or a grant/],
+    [unknown, /^- You may only add lines\./, / Add no line to an item, a paragraph or a block of a decisions section, or to one anywhere in the Task that names an approval, a waiver or a grant/],
+  ] as const) {
+    assert.match(prompt.find((line) => where.test(line))!, new RegExp(`${units.source}${nothing.source}${own.source}${prompt === other ? ' A line that you change in such an item, paragraph or block counts as a new one\\.' : ''}$`));
+    assert.equal(prompt.filter((line) => own.test(line)).length, 1);
+  }
   for (const prompt of [other, unknown]) {
     assert.ok(says(prompt, /^- decision is null in every edit\.$/));
     assert.ok(!says(prompt, /another line of a decisions section|agrees with the rule/));
@@ -291,6 +302,7 @@ const GONE = 'The revision\'s answer cannot be used: edit 1 drops, changes or mo
 const USERS = 'The revision\'s answer cannot be used: edit 1 drops, changes or moves a protected line of the Task (in a planner\'s text: a decision of the user or the owner, an approval, a waiver, a grant or a heading of a decisions section).';
 const UNSAID = 'The revision\'s answer cannot be used: edit 1 changes a decision of the Task, and its field decision does not say what is decided now.';
 const FREED = 'The revision\'s answer cannot be used: a protected line of the Task is free after the edits.';
+const ADDED = 'The revision\'s answer cannot be used: a line is added to a protected item or paragraph of the Task.';
 const SWALLOWED = 'The revision\'s answer cannot be used: the correction of a decision would not show as a list item, because a code block or an HTML block without its end takes it in, or because of its own text.';
 const LIST = '## Decisions taken without asking';
 const listed = `${HEAD}\n# R-1\n\n## Decisions\n\n- Two rounds.\n\n${LIST}\n\nThe planner decided:\n\n- One module.\n  It is small.\n- A map, as “the user said”.\n- One test.\n  - It is waived on CI.\n\nFor every workspace.\n\n## Files\n\n- src/a.ts\n`;
@@ -513,6 +525,67 @@ test('every protected line still stands protected after the edits: an edit that 
   }
 });
 
+const ALL = ['planner', 'other', 'unknown'] as const;
+const PHONES = 'On phones use the wide layout instead.';
+// Each of these edits in each of these cases of the last word: refused because of the added line, or saved.
+const added = async (task: string, old: string, next: string, refused: readonly LastWord[], saved: readonly LastWord[] = []): Promise<void> => {
+  for (const word of refused) {
+    assert.equal(await refusal(task, { edits: [edit(old, next)], answers: FIXED }, 1, word), ADDED, `${word}: ${next}`);
+  }
+  for (const word of saved) {
+    assert.equal(await revised(task, [edit(old, next)], { word }), task.replace(old, next), `${word}: ${next}`);
+  }
+};
+
+test('nothing is added to what the user decided, whosever the last word is: an answer that puts a line into the same item, paragraph or table is refused, and the next item or a paragraph of its own saves', async () => {
+  const decisions = (...lines: string[]): string => `${HEAD}\n# R-1\n\n## Decisions\n\n${lines.join('\n')}\n\n## Files\n\n- src/a.ts\n`;
+  const chose = 'The user chose a compact layout on every screen.';
+  for (const marker of ['-', '1.']) {
+    const item = `${marker} ${chose}`;
+    for (const next of [`${item}\n  - ${PHONES}`, `${item}\n  ${PHONES}`, `${item}\n${PHONES}`, `${item}\n\n  ${PHONES}`]) {
+      await added(decisions(item), item, next, ALL);
+    }
+    for (const next of [`${item}\n${marker} ${PHONES}`, `${item}\n\n${PHONES}`]) {
+      await added(decisions(item), item, next, [], ALL);
+    }
+  }
+  for (const next of [`${PHONES}\n${chose}`, `${chose}\n${PHONES}`]) {
+    await added(decisions(chose), chose, next, ALL);
+    await added(decisions(chose), chose, next.replace('\n', '\n\n'), [], ALL);
+  }
+  // The same words as a line of the item, and a decision that is told for nothing.
+  const wide = decisions(`- ${chose}`, '  It is small.');
+  await added(wide, '  It is small.', '  It is small.\n  It is small.', ALL);
+  assert.equal(await refusal(wide, { edits: [decides('  It is small.', `  It is small.\n  ${PHONES}`, PHONES)], answers: FIXED }), ADDED);
+  // A blank line between them is judged by the other rules alone.
+  await added(wide, '  It is small.', '\n  It is small.', [], ALL);
+  await added(decisions('| The user chose | compact |', '| --- | --- |', '| Tablets | compact |'), '| Tablets | compact |', '| Tablets | compact |\n| Phones | wide |', ALL);
+  // An answer that breaks another rule too is refused in the words of that rule.
+  assert.equal(await refusal(wide, { edits: [edit(`- ${chose}`, `- ${chose}\n  ${PHONES}`)], answers: FIXED }), FREED);
+});
+
+test('a line comes into an approved item without an edit of it, where a blank line goes; a decision that names no person gets no line where the planner does not have the last word, and an item that only holds a quotation outside the decisions still can', async () => {
+  const goal = `${HEAD}\n# R-1\n\n## Goal\n\n- The user approved the compact layout.\n\nThe list is sorted by name.\n`;
+  await added(goal, '- The user approved the compact layout.\n\nThe list is sorted by name.', '- The user approved the compact layout.\nThe list is sorted by name.', ['planner', 'other']);
+  const task = `${HEAD}\n# R-1\n\n## Decisions\n\n- The list has one column.\n\nTwo rounds.\n\n## Files\n\n- “Ready first”\n`;
+  await added(task, '- The list has one column.', `- The list has one column.\n  ${PHONES}`, ['other', 'unknown'], ['planner']);
+  await added(task, 'Two rounds.', `Two rounds.\n${PHONES}\n===`, ['other', 'unknown']);
+  await added(task, '- “Ready first”', `- “Ready first”\n  ${PHONES}`, [], ALL);
+  // Beside an approval nested in it, a line of an item is not kept for itself: it can go, but no other comes.
+  const layout = `${HEAD}\n# R-1\n\n## Goal\n\n- The layout is compact.\n  - On phones too.\n  - The user approved it.\n`;
+  await added(layout, '  - On phones too.', `  - ${PHONES}`, ['other']);
+  assert.equal(await revised(layout, [edit('  - On phones too.', '')], { word: 'other' }), layout.replace('  - On phones too.\n', ''));
+});
+
+test('a carriage return inside an added line hides no words: refused in each of the three cases', async () => {
+  const task = `${HEAD}\n# R-1\n\n## Decisions\n\n- The user chose a compact layout on every screen.\n`;
+  for (const word of ALL) {
+    for (const hidden of [`- New.\r${PHONES}`, `\r  ${PHONES}`]) {
+      assert.equal(await refusal(task, { edits: [edit('- The user chose a compact layout on every screen.', `- The user chose a compact layout on every screen.\n${hidden}`)], answers: FIXED }, 1, word), 'The revision\'s answer cannot be used: the new text of edit 1 is not whole lines joined with LF.', word);
+    }
+  }
+});
+
 test('in a planner\'s text no edit takes a line out of its decision or its section, whatever stands in its decision field: by a heading, a marker or a blank line, nor by a copy elsewhere; an edit that corrects one decision frees no other', async () => {
   const task = `${HEAD}\n# R-1\n\n## Decisions\n\n- First.\n- The user\nagreed to two.\n- The owner said\n\n  it is short.\n- Last\n  of all.\n\n## Notes\n\n- One note.\n\n  It is approved.\n\nChange it.\n`;
   const said = 'Another first, by README.md.';
@@ -533,7 +606,7 @@ test('in a planner\'s text no edit takes a line out of its decision or its secti
   for (const [old, next] of [['  - The user said: two.', '- Rejected:\n  - The user said: two.'], ['The owner said: one.', '- Rejected:\nThe owner said: one.']] as const) {
     assert.equal(await refusal(nested, { edits: [decides(old, next, null)], answers: FIXED }), FREED, next);
   }
-  assert.equal(await revised(nested, [decides('The owner said: one.', 'By README.md:\nThe owner said: one.', null)]), nested.replace('The owner', 'By README.md:\nThe owner'));
+  assert.equal(await refusal(nested, { edits: [decides('The owner said: one.', 'By README.md:\nThe owner said: one.', null)], answers: FIXED }), ADDED);
   assert.equal(await refusal(task, { edits: [decides('- First.', `- Other.\n\n${LIST}`, said)], answers: FIXED }), FREED);
   assert.equal(await refusal(task, { edits: [decides('- First.\n- The user', '- The user\n- First.', said)], answers: FIXED }), FREED);
   assert.equal(await revised(task, [decides('- First.\n- The user', '- Other.\n- The user', said)]), `${task.replace('- First.', '- Other.')}\n${LIST}\n\n- ${said}\n`);
@@ -722,7 +795,8 @@ test('in a block quote each list item and each paragraph is a decision of its ow
   // A paragraph that is kept with the quote under it becomes no part of an item above it.
   const kept = text('Two rounds.', '> 1. The user agreed.');
   assert.equal(await refusal(kept, { edits: [edit('Two rounds.', 'New\n> - New\nTwo rounds.')], answers: FIXED }), FREED);
-  assert.equal(await revised(kept, [edit('Two rounds.', 'New\nTwo rounds.')]), kept.replace('Two', 'New\nTwo'));
+  assert.equal(await refusal(kept, { edits: [edit('Two rounds.', 'New\nTwo rounds.')], answers: FIXED }), ADDED);
+  assert.equal(await revised(kept, [edit('Two rounds.', 'New\n\nTwo rounds.')]), kept.replace('Two', 'New\n\nTwo'));
   // A quote right under the words that name the user is kept with them.
   for (const lines of [['The user said:', '> two rounds.'], ['1. The user said:', '> two rounds.'], ['1. The user said:', '', ' > two rounds.']]) {
     const old = lines.at(-1)!;

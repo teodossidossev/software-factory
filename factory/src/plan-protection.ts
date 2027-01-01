@@ -3,8 +3,8 @@
 // a quotation of at least three characters or a word of approval, waiver or grant. A targeted one keeps
 // every line where no planner is known, and in a planner's text the user's decisions, the words of
 // approval, waiver or grant and the headings of the decisions sections; the other decisions can change
-// there. protectedIndexes reads lines by their form, also in fenced code; planUnits reads a planner's text
-// as Markdown.
+// there. nothingAdded says for a targeted one that no line came into a protected item or paragraph.
+// protectedIndexes reads lines by their form, also in fenced code; planUnits reads a text as Markdown.
 import type { LastWord } from './ticket-history.js';
 
 const QUOTATION = /“[^”]{3,}”|"[^"]{3,}"/;
@@ -183,10 +183,9 @@ export function droppedProtected(input: string, output: string): string[] {
   return protectedLines(input).filter((line) => !kept.has(line));
 }
 
-// A list item, a paragraph or a heading, in a text whose last word is a planner's. As in Markdown, an item
-// holds what is indented as far as its text, nested items, paragraphs and headings, and the prose that goes
-// on with its last paragraph. A heading inside an item is a part of the item and also a unit of its own,
-// which comes before the item's.
+// A list item, a paragraph or a heading of a Task. As in Markdown, an item holds what is indented as far as
+// its text, nested items, paragraphs and headings, and the prose that goes on with its last paragraph. A
+// heading inside an item is a part of the item and also a unit of its own, which comes before the item's.
 // A heading stays in a decisions section and with the word decision in it. A paragraph with a line of signs
 // under it is a heading. It also stays where the words of the paragraph would keep it, because the writer
 // may have meant a rule.
@@ -215,7 +214,8 @@ export interface PlanUnit {
   within: readonly number[];
   // The number of the planner's list that it is an item of. It can have more beside that item.
   list: number | undefined;
-  // It stays word for word.
+  // It stays word for word in a planner's text. In every text nothingAdded keeps other lines out of it,
+  // unless it is a heading.
   fixed: boolean;
 }
 
@@ -241,7 +241,7 @@ interface Block {
   item?: { kind: string; content: number; alone: boolean; body: Reader };
 }
 
-// A planner's text as it is read.
+// A text as it is read in Markdown.
 export interface PlannerText {
   units: PlanUnit[];
   // The places of the lines that Markdown takes into a block without its end, from its first line on, each
@@ -654,6 +654,17 @@ export function unitsStand({ units, swallowed }: PlannerText,corrected: Readonly
       return whole && !inOther && !mixed && (now.fixed || !unit.fixed) && (!unit.decision || (now.decision && (unit.list !== undefined || now.list === undefined)));
     });
   });
+}
+
+// Whether no protected item or paragraph holds a line after the edits that it did not hold before, be it
+// fresh or from elsewhere in the Task. Protected are the fixed units, and where the last word is not a
+// planner's or no planner is known the decisions too; headings are not. A line counts by its place before
+// the edits, so a copy of a line of the unit is fresh, and a blank line counts for nothing. Each unit after
+// the edits with a line of a protected one counts, also a heading that was made of it.
+export function nothingAdded({ units }: PlannerText, lastWord: LastWord, after: readonly RevisedLine[]): boolean {
+  const owners = new Map(units.filter((unit) => unit.form !== 'heading' && (unit.fixed || (unit.decision && lastWord !== 'planner'))).flatMap((unit) => unit.lines.map((index) => [index, unit] as const)));
+  const ownerOf = ({ from: index }: RevisedLine): PlanUnit | undefined => (index === undefined ? undefined : owners.get(index));
+  return planUnits(after.map((line) => line.text)).every((unit) => new Set(unit.lines.map((place) => ownerOf(after[place]!))).size === 1);
 }
 
 // The places of the lines that a targeted revision keeps, in the case of the text's last word. In a

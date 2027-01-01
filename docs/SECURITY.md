@@ -8,8 +8,9 @@ between "protected" and "open", and after every audit.
 Last checked: 2027-01-01, [code and project audit](audits/2027-01-01-readiness.md) at
 `e3cc8747`. Of 92 merges, 87 had a recorded pass on the merged tree before the merge.
 The other five archives also showed the merge step as done. A separate test with a simulated
-planner response showed that a targeted revision could extend a user's decision. Both limits
-are described under Open. This audit did not repeat the sandbox experiments.
+planner response showed that a targeted revision could extend a user's decision. SF-756 closed
+this limit; the one about the archive is described under Open. This audit did not repeat the
+sandbox experiments.
 
 Before it: 2026-12-27, [workflow refactor audit](audits/2026-12-27-workflow.md) at
 `aba490c6`. The push check reads all effective push addresses. Local paths are allowed and
@@ -687,10 +688,6 @@ refused), and the factory's test command passed in a sandbox without network on 
   passing check on the merged tree. A pass during preparation can cover a different tree.
   For assurance, compare the successful `merge_checked` event with the tree of the actual merge
   commit and check that the pass came first.
-- **A targeted revision can add words to a protected decision.** In a planner's text the
-  original lines can all survive while a new line in the same item contradicts them. The
-  revision can pass validation without an entry in “Decisions taken without asking”.
-  Review the entire changed item when checking what the revision decided.
 - **A quick fix's lines reach the merge request read by no reviewer but you.** Within its bound
   and away from the sensitive paths, no Claude review and no Codex gate read them. The bound is per
   quick fix, measured from the change you last had: several quick fixes in a row add up.

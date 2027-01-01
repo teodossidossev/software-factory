@@ -4,7 +4,7 @@
 // line where an operation changes it.
 import * as z from 'zod/v4';
 import type { CodexTask } from './gate.js';
-import { commonPlaces, DECIDED_WORDS, indentOf, isOpenDecision, keptIndexes, PLANNER_KINDS, type PlannerText, type PlanUnit, planUnits, PROTECTED_KINDS, readPlannerText, type RevisedLine, showsNothing, staysProtected, unitsStand } from './plan-protection.js';
+import { commonPlaces, DECIDED_WORDS, indentOf, isOpenDecision, keptIndexes, nothingAdded, PLANNER_KINDS, type PlanUnit, planUnits, PROTECTED_KINDS, readPlannerText, type RevisedLine, showsNothing, staysProtected, unitsStand } from './plan-protection.js';
 import { changedScopeLine, type ScopeGrounds, scopePrompt } from './plan-revision-scope.js';
 import { issues } from './review.js';
 import { SKILL_BLOCKS_LINE } from './skills.js';
@@ -46,6 +46,9 @@ export const targetedTask = (schemaFile: string, outputFile: string): CodexTask<
 
 const HELD = 'When old holds a protected line, new holds it too, word for word and in the same order.';
 const DECIDED = 'every line of a decisions section, its heading included, and every list item or paragraph that holds a quotation or names an approval, a waiver or a grant.';
+// That nothing is added to these items and paragraphs, and where a clarification goes instead.
+const nothingInto = (units: string): string => `Add no line to ${units}, neither a new one nor one from elsewhere in the Task: none nested in it, none above or below it that goes on with it, indented or not, and none right under it but the next item of its list. A clarification gets an item of its own in the list, or a paragraph of its own with a blank line above and below it and no indentation.`;
+const NOT_PLANNERS = nothingInto('an item, a paragraph or a block of a decisions section, or to one anywhere in the Task that names an approval, a waiver or a grant');
 const OWN_LIST = 'list under a heading whose whole text is “Decisions taken without asking” (case and a final colon do not count)';
 
 // What the edits may change, in the case of the text's last word.
@@ -54,16 +57,16 @@ const MAY_CHANGE: Record<LastWord, readonly string[]> = {
     '- The planner had the last word on this text. A decisions section goes from a heading that holds the word decision to the next heading of the same or a higher level. A paragraph with a line of = or - right under it is a heading too, of level 1 or 2, and a line in a code block or an HTML block is none. One in an item or a block quote ends no section outside it. A decision is one list item or one paragraph in it. An item holds, as in Markdown, what is indented as far as its text, nested items and paragraphs included, and the lines that go on with its last paragraph. A marker or a paragraph after a blank line that is indented less is a decision of its own. In a block quote that stands in no item, each list item and each paragraph is one too. So is a code block, fenced or indented, or an HTML block that stands in no item.',
     `- Where a finding needs it, you may correct the planner's own choices: the items of the ${OWN_LIST}. Their edits have the decision null. A paragraph, a block quote, a code block or an HTML block that stands in none of these items is another decision. After the first item it ends the list, and so does a rule (---): the items below it are other decisions too.`,
     '- Another decision that goes against a recorded rule, change so far that it agrees with the rule, and no further. Give each such decision an edit of its own. Its field decision holds one line, without a list marker: what is decided now, and which rule the old decision went against, with its file and section. The factory adds this line to that list, so do not add it yourself.',
-    `- The protected lines may not change, also not with a decision. They are: each decision, items of that list included, that holds the word user or owner and also one of these: ${DECIDED_WORDS.join(', ')}; or that names the user's or the owner's yes; each list item, paragraph, code block or HTML block of the Task with a word of approval, waiver or grant anywhere in it; and every heading in a decisions section, with the line of = or - under it. What is indented deeper than the marker of a protected item is protected with it, except for the next item of its list, and so is a block quote, a code block or an HTML block right under a protected item or paragraph. Where the words that protect stand in such a part, the item or paragraph above it is protected too. A paragraph with such words stays also where a line of = or - under it makes it a heading. A quotation alone protects nothing. ${HELD}`,
+    `- The protected lines may not change, also not with a decision. They are: each decision, items of that list included, that holds the word user or owner and also one of these: ${DECIDED_WORDS.join(', ')}; or that names the user's or the owner's yes; each list item, paragraph, code block or HTML block of the Task with a word of approval, waiver or grant anywhere in it; and every heading in a decisions section, with the line of = or - under it. What is indented deeper than the marker of a protected item is protected with it, except for the next item of its list, and so is a block quote, a code block or an HTML block right under a protected item or paragraph. Where the words that protect stand in such a part, the item or paragraph above it is protected too. A paragraph with such words stays also where a line of = or - under it makes it a heading. A quotation alone protects nothing. ${HELD} ${nothingInto('a protected item, paragraph or block')}`,
     '- Take no other decision back and reword none.',
   ],
   other: [
-    `- The protected lines may not change: ${DECIDED} ${HELD}`,
+    `- The protected lines may not change: ${DECIDED} ${HELD} ${NOT_PLANNERS} A line that you change in such an item, paragraph or block counts as a new one.`,
     `- The planner did not have the last word on this text. So the items of the ${OWN_LIST} are protected too.`,
     '- Take no decision back and reword none.',
   ],
   unknown: [
-    `- You may only add lines. No planner is known to have written this text, so every line below the front matter is protected, blank ones too. ${HELD}`,
+    `- You may only add lines. No planner is known to have written this text, so every line below the front matter is protected, blank ones too. ${HELD} ${NOT_PLANNERS}`,
     '- Take no decision back, also not by a line that you add.',
   ],
 };
@@ -395,8 +398,9 @@ export async function applyTargeted(task: string, lastWord: LastWord, output: Ta
   const lines = linesOf(task);
   const from = bodyStart(lines);
   const guarded = keptIndexes(task, lastWord);
-  const before: PlannerText = lastWord === 'planner' ? readPlannerText(lines.map((line) => line.text)) : { units: [], swallowed: new Map() };
-  const { units } = before;
+  const before = readPlannerText(lines.map((line) => line.text));
+  // Only in a planner's text does an edit change a decision with its field decision.
+  const units = lastWord === 'planner' ? before.units : [];
   const what = { planner: PLANNER_KINDS, other: PROTECTED_KINDS, unknown: 'every line, because no planner is known to have written it' }[lastWord];
   const nameable = [...guarded, ...units.filter((unit) => unit.decision).flatMap((unit) => unit.lines)];
   const mayWaitOn = new Set([...lines.slice(1, Math.max(1, from - 1)), ...nameable.map((index) => lines[index]!)].map((line) => line.text.trim()).filter((text) => text !== ''));
@@ -406,7 +410,7 @@ export async function applyTargeted(task: string, lastWord: LastWord, output: Ta
     throw new UnusableAnswer(scope.fault);
   }
   // In Markdown a carriage return ends a line, also without LF, so what follows it would escape planUnits.
-  const broken = lastWord === 'planner' ? output.edits.findIndex((edit) => /\r[^\n]/.test(edit.new)) : -1;
+  const broken = output.edits.findIndex((edit) => /\r[^\n]/.test(edit.new));
   if (broken >= 0) {
     refuse(`the new text of edit ${broken + 1} is not whole lines joined with LF.`);
   }
@@ -444,6 +448,9 @@ export async function applyTargeted(task: string, lastWord: LastWord, output: Ta
   const revised = ended.map((line) => line.text + line.eol).join('');
   if (!(lastWord === 'planner' ? unitsStand(before, changed, ended) : staysProtected(task, revised, lastWord))) {
     refuse('a protected line of the Task is free after the edits.');
+  }
+  if (!nothingAdded(before, lastWord, ended)) {
+    refuse('a line is added to a protected item or paragraph of the Task.');
   }
   // A finding that waits on the scope: line shows it as the saved Task has it.
   const shown = (line: string): string => (line.trim() === scope?.before ? scope.after : line.trim());

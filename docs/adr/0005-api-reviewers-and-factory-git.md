@@ -404,11 +404,13 @@ Finding 1 of the audit of that day (`docs/audits/2027-01-01-readiness.md`), with
 correction. On the Merge request page the step of the merge was done as "Merge when the checks pass" for every
 merge, also for five that were made outside the factory and have no passing check in its records.
 
-- **Merged by the factory.** The job's log holds the merge that the factory made. The step says that the checks
-  passed, because the factory merges only right after its check of that very change. A check that failed before
-  that one takes nothing away.
-- **Merged outside the factory.** The log holds only that the merge was found on the host. The step says this,
-  and what the last check before it gave: passed, failed, cut short, or none. The card no longer says that the
-  factory landed the change.
+- **Merged by the factory.** The job's log holds the merge that the factory made. Where the last check before
+  it passed, the step says so, because the factory then merges that very change at once. A check that failed
+  before that one takes nothing away. In every other case the step says only that the factory merged it, because
+  without a test command it merges without a check.
+- **Merged outside the factory.** The log holds only that the merge was found on the host or in the base branch.
+  The step says this, and what the last check gave that had ended by the time of the merge: passed, failed, cut
+  short, or none. The card no longer says that the factory landed the change.
 - **Nothing is guessed.** No record is changed afterwards. A check that ends after the merge proves nothing for
-  it and stays in the Stream.
+  it and stays in the Stream. Where the time of the merge is not known, the step names no check. Where the log
+  names no merge at all, the step says only that the change is merged.

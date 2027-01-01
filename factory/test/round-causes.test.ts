@@ -8,7 +8,7 @@ import { decisionMessage } from '../src/execution/workflow-decisions.js';
 import { fixText, pointerLine } from '../src/fix-history.js';
 import { costSum, jobCosts, keptJobCosts } from '../src/job-cost.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
-import { factoryPrompt, quickFixNote } from '../src/prompts.js';
+import { factoryPrompt } from '../src/prompts.js';
 import { type RoundCauses, roundCauses } from '../src/round-causes.js';
 import { temp } from './support/harness.js';
 
@@ -31,6 +31,13 @@ const prompt = (round: number, first: string, by?: 'user' | 'factory'): Line => 
 const implement = prompt(1, `/implement ${TASK}`, 'factory');
 const fix = (round: number, by?: 'factory'): Line => prompt(round, `/implement ${TASK} Fix ${round - 1}`, by);
 const message = (round: number, text = 'Make it blue.'): Line => prompt(round, text, 'user');
+// The words of a quick fix with the note behind them, as an earlier release sent them.
+const QUICK_FIX_PROMPT = `Make it blue.
+
+This is a quick fix of the change the user has for review: make only the change asked above.
+It goes to MR preparation without a review round only while the change since the hand-over has at most 20 added plus deleted lines in at most 3 files, no binary file or submodule, no sensitive path (dependency manifests, lock files, build and CI configuration), no path the Task's may_touch names, no security-relevant path (auth, token, secret, session, sandbox and such words), no agents' instructions file (CLAUDE.md, AGENTS.md) and no path outside the Task's scope; otherwise the factory sends it through the full review loop.
+Run the fast checks of the files you touched (lint, type check, unit tests), not the whole test suite.
+Report those checks in ## Checks, each with its result.`;
 const state = (time: string, from: string, to: string, error?: { code: string; message?: unknown }): Line => ({ ts: at(time), iteration: 1, state: { from, to, ...(error === undefined ? {} : { error }) } });
 const stop = (time: string, code: string, text?: unknown): Line => state(time, 'working', 'needs_human', { code, ...(text === undefined ? {} : { message: text }) });
 const goOn = (time: string): Line => state(time, 'needs_human', 'working');
@@ -120,7 +127,7 @@ test('round causes: a quick fix, an E2E Fix, the conflict prompt and another pro
   const { jobs, count } = await counted('kinds', 5);
   await saveFix(jobs, 2, 'E2E');
   const result = await count([
-    implement, state('10:00', 'awaiting_review', 'ready_for_human_review'), state('10:05', 'ready_for_human_review', 'working'), message(2, `Make it blue.\n\n${quickFixNote(20, 3)}`),
+    implement, state('10:00', 'awaiting_review', 'ready_for_human_review'), state('10:05', 'ready_for_human_review', 'working'), message(2, QUICK_FIX_PROMPT),
     fix(3, 'factory'),
     prompt(4, "The factory's rebase of T-1-demo onto main stopped with conflicts.", 'factory'),
     prompt(5, 'Continue where you stopped.', 'factory'),

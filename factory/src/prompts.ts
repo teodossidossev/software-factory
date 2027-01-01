@@ -101,17 +101,10 @@ export interface MrPromptInput {
   checks?: readonly string[];
 }
 
-// Keep the boundary lines around the note so the Stream can strip it.
+// The first and the last line of the note that an earlier release put behind a person's words. The
+// Stream finds the note in a recorded prompt by them and shows only the words.
 export const QUICK_FIX_LEAD = 'This is a quick fix of the change the user has for review: make only the change asked above.';
 export const QUICK_FIX_END = 'Report those checks in ## Checks, each with its result.';
-export function quickFixNote(maxLines: number, maxFiles: number): string {
-  return [
-    QUICK_FIX_LEAD,
-    `It goes to MR preparation without a review round only while the change since the hand-over has at most ${maxLines} added plus deleted lines in at most ${maxFiles} ${maxFiles === 1 ? 'file' : 'files'}, no binary file or submodule, no sensitive path (dependency manifests, lock files, build and CI configuration), no path the Task's may_touch names, no security-relevant path (auth, token, secret, session, sandbox and such words), no agents' instructions file (CLAUDE.md, AGENTS.md) and no path outside the Task's scope; otherwise the factory sends it through the full review loop.`,
-    'Run the fast checks of the files you touched (lint, type check, unit tests), not the whole test suite.',
-    QUICK_FIX_END,
-  ].join('\n');
-}
 
 const mrSliceRule = (heading: string): string => `If the Task file's front matter has both \`part_of:\` and \`slice: N/M\`, begin \`${heading}\` with the bullet \`- Slice N of M of <part_of>.\``;
 

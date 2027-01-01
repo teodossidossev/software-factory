@@ -362,3 +362,21 @@ whole round anyway. A second way to ask for the same thing saved no review and c
 the page every time.
 
 The rest of this ADR stands.
+
+## Amendment 2027-01-01 (SF-754): a repair covers every case of the same defect
+
+On 2026-12-31 the user agreed to a proposal of the watcher (ADR 0008). A repaired finding often came
+back a round later in another field, another kind of record or another way in, so one cause took
+several rounds.
+
+- **The reviewers** name in one item every place and case with the same defect that they can show, not
+  the first one they find.
+- **The Implementer** looks for the places and cases with the same defect before it repairs a blocker or
+  major item, and repairs together all that the Task covers. The item's note in the Report names them. One
+  that lies outside the Task stays as it is, and the note says so.
+- **The next review** checks that list. A place that it misses shows that the settlement is wrong, so the
+  item is reopened by its id, as "how the review loop ends" above says. A narrower variant of a settled
+  finding is still not raised.
+- **Nits stay out of it**: nobody searches for the other places of a nit.
+- The steps of a workspace's own and the last review stay as they are, because they see neither the Report
+  nor the ledger.

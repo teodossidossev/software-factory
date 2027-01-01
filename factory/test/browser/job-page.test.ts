@@ -1345,6 +1345,8 @@ browserTest('job page: the drafts of a question are ticked and its words written
   const card = page.locator('#stopblock');
   const [yes, field] = [card.locator('#answer-yes-button'), card.getByRole('textbox', { name: 'Words with your answer, if you like' })];
   const box = (name: string) => card.getByRole('checkbox', { name, exact: false });
+  // The details of the job bring the drafts, all at once, and can come after the Stream has opened.
+  await card.locator('.dr-row').first().waitFor();
   assert.deepEqual([await card.locator('.dr-row').count(), await card.locator('input:checked').count(), await yes.isDisabled(), await yes.innerText()], [6, 0, true, 'Yes, the ticked ones']);
   // From the disclosure Tab goes through the ticks to the field, and Space ticks.
   await card.getByText('The whole question').focus();
@@ -1391,6 +1393,9 @@ browserTest('job page: on a phone the drafts of a question, its field and its th
   const { page } = fx;
   await openFixtureJob(fx, 'SF-47', { width: 390, height: 844 }, () => new Promise(() => undefined));
   const card = page.locator('#stopblock');
+  // The drafts can come after the Stream has opened, and the loop below goes only through those that are there.
+  await card.locator('.dr-row').first().waitFor();
+  assert.equal(await card.locator('.dr-row').count(), 6);
   for (const width of [390, 360]) {
     await page.setViewportSize({ width, height: 844 });
     assert.deepEqual(await tooWide(fx, '#stopblock'), [], `at ${width}`);

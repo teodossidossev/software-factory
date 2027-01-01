@@ -88,9 +88,11 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
 6. **Fix**: a verdict of either with a blocker or major item makes one `## Fix N` in the Task
    file: a lead line per reviewer, then each item with its ledger id, `1. [R7, major] …`, and who
    raised it (an item both raised is one item), the nits last, as optional. The next turn runs
-   `/implement .software-factory/APP-12.md Fix N` in the same session. The Implementer answers each
-   item in its Report as `fixed`, `contested` (with evidence), `escalated` (a question for you) or
-   `left` (nits only). Back to step 3.
+   `/implement .software-factory/APP-12.md Fix N` in the same session. Before it repairs a
+   blocker or major item, the Implementer looks for the same defect elsewhere in what the Task
+   covers, and repairs all of it in the same round. It answers each item in its Report as `fixed`,
+   `contested` (with evidence), `escalated` (a question for you) or `left` (nits only). Back to
+   step 3.
 7. **Clean**: no blocker or major left. For a job that had fix rounds, the simplification pass may
    offer to remove what the fixes added that the Task does not need (`needs_human`,
    `simplify_offered`: Simplify or Skip).

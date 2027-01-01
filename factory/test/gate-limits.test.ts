@@ -610,9 +610,18 @@ test('the review prompt and the gate prompt ask for a complete verdict, from the
   const complete = 'A verdict is complete: it lists every blocker and major item the Patch has';
   const rules = handbookSection(handbook, '## Review rules');
   assert.match(rules, /\n- A `fix` lists concrete items[^\n]*\n(?: {2}[^\n]*\n)*- A verdict is complete: it lists every blocker and major item the Patch has, not the first one\n/);
+  // The next bullet: an item names every place with the same defect, and a settled one is checked by its note.
+  const everyPlace = [
+    '- A blocker or major item names every place and case with the same defect that you can show, not the',
+    '  first one you find. When such an item comes back as `fixed`, check the places and cases that its',
+    '  note names, and look for one that it misses. One that it misses shows that the settlement is',
+    '  wrong: set `reopens` to the item\'s id and name the place.',
+  ].join('\n');
+  const bullets = rules.split(/\n(?=- )/);
+  assert.equal(bullets[bullets.findIndex((bullet) => bullet.startsWith(`- ${complete}`)) + 1], everyPlace);
   const input = { ticket: 'G-1', iteration: 1, task: 't', report: 'r', patch: Buffer.from('p'), patchTruncated: false, files: [], handbook };
   for (const prompt of [reviewPrompt(input), gatePrompt({ ...input, baseCommit: 'abc' })]) {
-    assert.ok(prompt.includes(rules) && prompt.includes(complete), prompt);
+    assert.ok(prompt.includes(rules) && prompt.includes(complete) && prompt.includes(everyPlace), prompt);
   }
 });
 

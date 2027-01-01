@@ -2784,8 +2784,10 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   - Fix sections carry the ids: `1. [R7, major] \`path\`: problem Expected: expected`; a fix the
     user decided ends with `The user decided: fix.` and the user's note, and is never optional.
   - The Implementer answers each item in the Report: `| R7 | fixed / contested / escalated / left
-    | <evidence or note> |`. After each iteration the factory reads the table of the Fix section it
-    answers, leniently: a row it cannot read leaves its entry `open`. `contested` needs evidence a
+    | <evidence or note> |`. The note of a `fixed` blocker or major names the other places and cases
+    with the same defect that the Task covers, repaired together with it, and says of one outside
+    the Task that it stays as it is. After each iteration the factory reads the table of the Fix
+    section it answers, leniently: a row it cannot read leaves its entry `open`. `contested` needs evidence a
     reviewer can check without the Implementer: a `path:line` of a file in the worktree (the line
     within it), a test file or a quoted test name that a test file of the worktree holds (`git grep
     --untracked`), a `§section` of the Task file (a heading of `review-task.md`, the copy the reviewers read), or the user's own message to the job quoted as
@@ -2806,9 +2808,10 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
     questions in the message.
   - The reviewers see `<settled_findings>` (every entry not `open`, with its response, evidence and
     the user's decision) and the rule not to raise a settled finding again, nor a narrower variant;
-    only a settlement wrong by evidence in the worktree is raised again, with `reopens` set to its
-    id. Both reviewers' item schema has `reopens` and `caused_by` (a ledger id or `""`; `""` when
-    absent in older records). A fix verdict of either reviewer reads against the ledger, in this
+    only a settlement wrong by evidence in the worktree is raised again, for example by a place with
+    the same defect that the Task covers and the note of a `fixed` blocker or major misses, with
+    `reopens` set to its id. Both reviewers' item schema has `reopens` and `caused_by` (a ledger id
+    or `""`; `""` when absent in older records). A fix verdict of either reviewer reads against the ledger, in this
     order: an item that reopens an `accepted_risk` entry is dropped (`dropped` in `review.json` or
     `gate.json`), by its `reopens` id or, raised again without it, by the same path and problem text
     (the known limit: a narrower variant in new words is not matched; only the prompt's rule keeps

@@ -412,7 +412,9 @@ its rules (no Git, no edits to the Task file) with every prompt, and appends the
 
 Every Fix item has a ledger id (`1. [R7, major] ...`); answer each one by its id:
 
-- `fixed`: done.
+- `fixed`: done. For a blocker or major that means every place and case with the same defect that the
+  Task covers, and the note names them; one that lies outside the Task stays as it is, and the note
+  says so.
 - `contested`: the item is wrong, with evidence a reviewer can check without you: a `path:line` in
   the worktree, a test name, a `§section` of the Task file, or the user's own message to this job
   quoted as `user message "<exact words>"` (at least 8 characters, which the factory finds in that
@@ -448,6 +450,10 @@ with every iteration. The Context owner does not review.
   found. After an item, keep reading the rest of the Patch and the files it changes. An item
   raised in a later round on lines an earlier round already showed is a miss of that round. An
   item still needs its evidence: do not pad the list, and a nit stays a nit.
+- A blocker or major item names every place and case with the same defect that you can show, not the
+  first one you find. When such an item comes back as `fixed`, check the places and cases that its
+  note names, and look for one that it misses. One that it misses shows that the settlement is
+  wrong: set `reopens` to the item's id and name the place.
 - Every item has a severity:
   - `blocker`: the change is wrong, unsafe or breaks the Task's acceptance.
   - `major`: a real defect or a Task requirement not met, but contained.

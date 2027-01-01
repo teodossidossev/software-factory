@@ -44,6 +44,17 @@ test('factoryPrompt\'s last rule puts the skills under the factory\'s rules: the
   assert.match(FACTORY_PROMPT_RULES, /^- Do not commit, stage, stash, push or switch branches;/m);
 });
 
+test('the prompt of a Fix turn tells the Implementer to repair every place with the same defect together, right before the rule on how items are answered', () => {
+  const rule = '- Before you repair a blocker or major Fix item, look for the same defect elsewhere in what the Task covers: other fields, other kinds of input, other ways in. Repair all of it together, and name these places and cases in the item\'s note. One that lies outside the Task stays as it is, and the note says so.';
+  const command = implementCommand('PROJ-1', ['implement'], 2);
+  for (const first of [resumedFixPrompt(command, ''), freshFixPrompt(command, { iteration: 2, report: 'r', files: [] }, 'abc')]) {
+    const lines = factoryPrompt(first, 'PROJ-1', 3, undefined, 'abc', true).split('\n');
+    const at = lines.indexOf(rule);
+    assert.ok(at >= 0, lines.join('\n'));
+    assert.ok(lines[at + 1]!.startsWith('- Answer each Fix item'), lines[at + 1]);
+  }
+});
+
 test('factoryPrompt with images (SF-065): one line names their folder and names before the rules; without images the prompt is as before', () => {
   const plain = factoryPrompt('/implement .software-factory/PROJ-1.md', 'PROJ-1', 1);
   assert.equal(factoryPrompt('/implement .software-factory/PROJ-1.md', 'PROJ-1', 1, { dir: '/w/.software-factory/PROJ-1', names: [] }), plain);

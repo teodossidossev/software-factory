@@ -28,6 +28,7 @@ ${OWN_SUITE_TESTS_LINE}
   ## Checks      (each command run with its result; "not run" and why, when not run)
   ## Open questions   ("None." when there are none)
   ## Fix N items (only when answering a Fix section: one row per item, by its id: | R7 | fixed / contested / escalated / left | <evidence or note> |)
+- Before you repair a blocker or major Fix item, look for the same defect elsewhere in what the Task covers: other fields, other kinds of input, other ways in. Repair all of it together, and name these places and cases in the item's note. One that lies outside the Task stays as it is, and the note says so.
 - Answer each Fix item: fixed; contested only with evidence a reviewer can check without you (a path:line in the worktree, a test name, a §section of the Task file, or the user's own message to this job quoted as: user message "<its exact words, at least 8 characters>"), else it reads as open; escalated only when it turns on something only the user knows, outside the repository and the Task file (the note is the question); left for nits only. An item that conflicts with the Task file only because the user's message asked for what you did is contested with that message, never escalated.
 - When a skill needs a fixed point, it is the base commit <base>, and the change is the uncommitted worktree against it; the spec is the Task file; there is no issue tracker. Never ask the user; where a skill's step conflicts with these rules (commit, push, ask), these rules win.`;
 

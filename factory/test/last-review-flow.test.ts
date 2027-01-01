@@ -6,7 +6,7 @@
 // for it; a failure runs once more, and a second one (an error, a skill folder without SKILL.md) stops
 // the job on last_review_failed before the commit, whose Retry runs it alone again (with
 // last_review_skill removed it cannot start: mr_failed); an Accept over a stop runs it before the
-// commit, a quick fix none; Abort leaves no record; an iteration whose tests fail runs none;
+// commit; Abort leaves no record; an iteration whose tests fail runs none;
 // what the user told the job is in the prompt of the iteration that followed it, not in an earlier one's.
 // Each session leaves one unified result in its run's iteration with what it measured: a failed one
 // and its retry, one whose stream failed after its result, and one cancelled by Abort or by a reset (in
@@ -690,10 +690,10 @@ test('Retry after last_review_failed runs the last review alone again: no Implem
   }
 });
 
-test('LF-5: an Accept over a stop runs the last review before the commit; a quick fix runs none', async () => {
+test('LF-5: an Accept over a stop runs the last review before the commit', async () => {
   const { env, repo } = await lastReviewEnv('last-review-accept', { settings: { ...gateEnv(), SF_SIMPLIFY: 'off' } });
   await putTask(env, repo, 'L-10', 'Greet the reader');
-  await script(env, [...cleanTurns('L-10'), { write: { 'README.md': 'hello dear reader\n' }, text: 'the quick fix' }, { write: { '.software-factory/L-10.mr.md': mrText('L-10') }, text: 'prepared again' }]);
+  await script(env, cleanTurns('L-10'));
   await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
   await codexScript(env, [{ exitCode: 3 }]);
   const served = await serve(env);
@@ -704,7 +704,7 @@ test('LF-5: an Accept over a stop runs the last review before the commit; a quic
     assert.equal((await reviewLog(env)).length, 1);
     const accepted = await runCli(env, ['accept', 'app', 'L-10']);
     assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
-    const ready = await waitFor(served, 'L-10', 'ready_for_human_review', 1);
+    await waitFor(served, 'L-10', 'ready_for_human_review', 1);
     assert.equal((await reviewLog(env)).length, 2);
     const record = await new JobStore(env.state).readLastReview('app', 'L-10', 1);
     assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
@@ -713,15 +713,6 @@ test('LF-5: an Accept over a stop runs the last review before the commit; a quic
     const ended = all.findIndex((event) => event.type === 'last_review');
     const readyAt = all.findIndex((event) => event.state?.to === 'ready_for_human_review');
     assert.ok(ended !== -1 && ended < readyAt, JSON.stringify(all.map((event) => event.type ?? event.state)));
-
-    const asked = await runCli(env, ['quickfix', 'app', 'L-10', 'Greet', 'the', 'reader', 'kindly']);
-    assert.equal(asked.code, 0, asked.stdout + asked.stderr);
-    await waitFor(served, 'L-10', 'ready_for_human_review', 2);
-    const fixed = await jobOf(env, 'L-10');
-    assert.notEqual(fixed.prepared_commit, ready.prepared_commit);
-    assert.equal(git(repo, 'show', `${fixed.prepared_commit}:README.md`), 'hello dear reader\n');
-    assert.equal((await reviewLog(env)).length, 2);
-    assert.equal(await exists(lastReviewPath(env, 'L-10', 2)), false);
     assert.equal((await lastReviewEvents(env, 'L-10')).length, 1);
   } finally {
     await stop(served);

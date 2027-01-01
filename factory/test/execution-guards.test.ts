@@ -478,23 +478,6 @@ test('a message to a job ready for review starts the round counts again: the nex
   }
 });
 
-test('a quick fix from ready_for_human_review starts the round counts again', async () => {
-  const env = await newEnv('ready-quick', gateEnv({ SF_GATE_MAX_ROUNDS: '2', SF_HANDOFF: 'off' }));
-  const repo = await newRepo(env, 'ready-quick-repo', false);
-  await putTask(env, repo, 'LIM-6', 'Go on');
-  await stalledRounds(env, 'LIM-6', { write: { 'c.txt': '3\n' }, text: 'Quick.' }, [
-    { write: { '.software-factory/LIM-6.mr.md': mrText('feat(LIM-6): Go on') }, text: 'prepared' },
-  ], [{ output: GATE_CLEAN }]);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'LIM-6' });
-    await countsAfterRequest(env, served, 'LIM-6', ['quickfix', 'Three', 'lines.']);
-    await waitFor(served, 'LIM-6', 'ready_for_human_review', 5);
-  } finally {
-    await stop(served);
-  }
-});
-
 test('the Fix round limit counts rounds without progress: a round that lowers the open findings is not counted, one that reopens a fixed entry is, though below the low', async () => {
   const env = await newEnv('limit-progress', { SF_REVIEW: 'on', SF_MAX_ITERATIONS: '1' });
   const repo = await newRepo(env, 'limit-progress-repo', false);

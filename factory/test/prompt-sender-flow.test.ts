@@ -1,7 +1,7 @@
 // End-to-end tests of the prompt's sender through sf serve and the fake Claude Code: every prompt
 // event of events.jsonl records who sent it (by), as it is written. The user's own words and what
-// the user chose to send (sf say, a quick fix, a message from the job page, the last review's Send, a
-// Resume with a message) are 'user', and only they are the user's messages (jobUserMessages); every
+// the user chose to send (sf say, a message from the job page, the last review's Send, a Resume with
+// a message) are 'user', and only they are the user's messages (jobUserMessages); every
 // prompt the factory builds on its own (the first prompt, a turn-limit continuation, a Resume
 // without a message, a fresh fix round, the MR prompt, the Fix of a conflict) is 'factory'.
 import assert from 'node:assert/strict';
@@ -144,13 +144,13 @@ test('a Resume with a message into a new session, with an AGENTS.md holding the 
   }
 });
 
-test('a quick fix, a message from the job page and the last review\'s Send are recorded by: user, and are the user\'s messages', TIMEOUT, async () => {
+test('sf say to a finished job, a message from the job page and the last review\'s Send are recorded by: user, and are the user\'s messages', TIMEOUT, async () => {
   const env = await newEnv('sender-user');
   const repo = await newRepo(env, 'sender-user-repo', false);
   await putTask(env, repo, 'S-2', 'Senders');
   await script(env, [
     { write: { 'a.txt': 'a\n' }, text: 'Report 1' }, mrTurn('S-2'),
-    { write: { 'a.txt': 'A\n' }, text: 'The quick fix' }, mrTurn('S-2'),
+    { write: { 'a.txt': 'A\n' }, text: 'The typo' }, mrTurn('S-2'),
     { write: { 'b.txt': 'b\n' }, text: 'The note' }, mrTurn('S-2'),
     { write: { 'c.txt': 'c\n' }, text: 'The comments' },
   ]);
@@ -160,9 +160,9 @@ test('a quick fix, a message from the job page and the last review\'s Send are r
     await call(served, 'start', { workspace: 'app', ticket: 'S-2' });
     await waitFor(served, 'S-2', 'awaiting_review', 1);
     await clean(served, 'S-2', 1);
-    // A quick fix goes on to MR preparation by itself.
-    await cli(env, 'quickfix', 'app', 'S-2', 'Fix', 'the', 'typo');
-    await waitFor(served, 'S-2', 'ready_for_human_review', 2);
+    await cli(env, 'say', 'app', 'S-2', 'Fix', 'the', 'typo');
+    await waitFor(served, 'S-2', 'awaiting_review', 2);
+    await clean(served, 'S-2', 2);
 
     const note = 'Keep the README line.';
     // The user's message from the job page's composer (the planner's note and its Send are gone: SF-427).

@@ -1557,13 +1557,13 @@ test('a workflow job whose runner died during MR preparation\'s tests: sf serve 
   assert.equal(checkpoint.superseded, undefined);
 });
 
-test('IPC: a Quick fix on a ready job enters its turn, never pinned', async () => {
-  const env = await newEnv('runner-workflow-quickfix', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
-  const repo = await newRepo(env, 'runner-workflow-quickfix-repo', false);
+test('IPC: a message to a ready job enters its turn, never pinned', async () => {
+  const env = await newEnv('runner-workflow-ready-say', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-ready-say-repo', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
-  await putTask(env, repo, 'Q-1', 'Quick fix');
+  await putTask(env, repo, 'Q-1', 'Rename');
   const mr = [
-    'feat(Q-1): Quick fix', '',
+    'feat(Q-1): Rename', '',
     '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
     '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
   ].join('\n');
@@ -1576,7 +1576,7 @@ test('IPC: a Quick fix on a ready job enters its turn, never pinned', async () =
     await call(served, 'start', { workspace: 'app', ticket: 'Q-1' });
     await until('the job to be ready', async () => (await jobs.read('app', 'Q-1'))?.state === 'ready_for_human_review');
     assert.equal((await checkpointIn(dir)).superseded, undefined);
-    const asked = await runCli(env, ['quickfix', 'app', 'Q-1', 'Rename', 'it']);
+    const asked = await runCli(env, ['say', 'app', 'Q-1', 'Rename', 'it']);
     assert.equal(asked.code, 0, asked.stdout + asked.stderr);
     const job = (await jobs.read('app', 'Q-1'))!;
     const checkpoint = await checkpointIn(dir);

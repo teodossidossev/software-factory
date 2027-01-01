@@ -185,7 +185,6 @@ readers('a failed step stops the job, refuses what needs an Implementer, and Ret
   const refusal = { code: 'invalid_state', message: STEP_CONTROLS };
   const commands: Record<string, () => Promise<unknown>> = {
     say: () => execution.say(APP, TICKET, 'Go on.'),
-    quick_fix: () => execution.quickFix(APP, TICKET, 'Change it.'),
     fix: () => execution.requestFix(APP, TICKET, 'Change it.'),
     review: () => execution.retryReview(APP, TICKET),
     settle: () => execution.settle(APP, TICKET, 'F1', 'accept'),

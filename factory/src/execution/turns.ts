@@ -650,10 +650,6 @@ export class TurnsPart {
     this.#user.checkSay(job, message);
   }
 
-  quickFix(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#user.quickFix(workspaceName, ticket, message);
-  }
-
   checkQuickFix(job: Job, message: string): void {
     this.#user.checkQuickFix(job, message);
   }

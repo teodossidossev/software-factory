@@ -618,48 +618,6 @@ test('Usage limit in an MR text turn after a guard rewrite: parked at mr_text (o
   }
 });
 
-test('Usage limit in a quick fix\'s MR text turn after a guard rewrite: Resume starts the MR text anew, the job\'s MR text in every prompt, the guard\'s count at zero', async () => {
-  const { env, repo } = await guardedEnv('limit-mr-quick');
-  await putTask(env, repo, 'L-13', 'Quick');
-  const named = mrText('feat(L-13): Quick').replace('- None.', '- Shared with product-frontend.');
-  await script(env, [
-    { write: { 'README.md': 'hello quick\n' }, text: 'iteration 1' },
-    { write: { '.software-factory/L-13.mr.md': mrText('feat(L-13): Quick') }, text: 'prepared' },
-    { write: { 'README.md': 'hello quick reader\n' }, text: 'quick fix' },
-    { write: { '.software-factory/L-13.mr.md': named }, text: 'prepared again' },
-    LIMIT_ERROR,
-    ...['anew', 'again', 'and again'].map((text) => ({ write: { '.software-factory/L-13.mr.md': named }, text })),
-  ]);
-  const served = await serve(env);
-  try {
-    await call(served, 'start', { workspace: 'app', ticket: 'L-13' });
-    await waitFor(served, 'L-13', 'awaiting_review', 1);
-    await call(served, 'mark_clean', { workspace: 'app', ticket: 'L-13' });
-    await waitFor(served, 'L-13', 'ready_for_human_review', 1);
-    const asked = await runCli(env, ['quickfix', 'app', 'L-13', 'Greet', 'the', 'reader']);
-    assert.equal(asked.code, 0, asked.stdout + asked.stderr);
-    const job = await waitParked(env, 'L-13');
-    assert.deepEqual([job.paused, job.quick_fix !== undefined], [{ from: 'preparing_mr', step: 'mr_text', at: job.paused!.at }, true]);
-    assert.equal((await runCli(env, ['resume', 'app', 'L-13'])).code, 0);
-    const stopped = await waitFor(served, 'L-13', 'needs_human');
-    assert.equal(stopped.error.code, 'guard_hit');
-    assert.match(stopped.error.message, /after 3 MR text turns/);
-    const log = await fakeLog(env);
-    assert.equal(log.length, 8);
-    // The first draft, the cut rewrite, the turn that Resume starts and its two rewrites all carry the job's MR text.
-    for (const index of [3, 4, 5, 6, 7]) {
-      assert.ok(log[index]!.prompt.includes('<mr_text>\nfeat(L-13): Quick\n'), `${index}: ${log[index]!.prompt}`);
-    }
-    assert.doesNotMatch(log[5]!.prompt, /This is attempt|The previous attempt failed/);
-    for (const [index, attempt] of [[4, 3], [6, 4], [7, 5]] as const) {
-      assert.ok(log[index]!.prompt.includes(`This is attempt ${attempt}. The previous attempt failed: The guard found text`), `${index}: ${log[index]!.prompt}`);
-    }
-    assert.deepEqual(log.slice(5).map((launch) => launch.sessionId), [1, 2, 3].map(() => log[4]!.sessionId));
-  } finally {
-    await stop(served);
-  }
-});
-
 // sf resume of the parked ticket is refused, by the CLI with its message (returned) and on the socket with code too: the
 // job's record, its states and its MR attempts stay as they were, and no Implementer turn is launched.
 async function resumeRefused(env: Env, ticket: string, code: string): Promise<string> {

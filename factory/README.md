@@ -72,7 +72,6 @@ bin/sf queue release              # needs sf serve; a job parked on a usage limi
 bin/sf queue on-limit resume-then-queue|resume-only|wait  # what the queue does when a usage limit resets (section Usage limit); needs sf serve
 bin/sf queue force <workspace> <ticket>        # Start anyway: the queued ticket starts whatever its Task check says; needs sf serve
 bin/sf say <workspace> <ticket> <message...>   # a user message into the session; on a handed-over job it is Ask for changes (section Hand-over to your checkout); needs sf serve
-bin/sf quickfix <workspace> <ticket> <message...>  # a quick fix of a job ready for review or handed over: one turn, then MR preparation without a review round while the change stays small and away from sensitive paths, else the full loop (Quick fix, below); needs sf serve
 bin/sf review <workspace> <ticket>             # retry a failed Claude review (needs_human with review_failed); needs sf serve
 bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, last_review_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; needs sf serve
 bin/sf accept <workspace> <ticket>             # accept the last iteration over a stopped gate (gate_rounds, gate_budget, gate_failed) or a ledger stop (review_churn, review_disputed), with a clean Claude review or none on the job, or at the Fix round limit (iteration_limit) whatever the last verdict, or over the workspace's failed tests or e2e specs (tests_failed, e2e_failed: without passing them), and prepare the MR; or skip the simplification pass's suggestions (simplify_offered); needs sf serve
@@ -3087,7 +3086,7 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   so it does not count. A message at a limit stop (`iteration_limit`, `gate_rounds`, `gate_budget`;
   Send, Tell it to go on), and a new request to a job in
   `ready_for_human_review` or `handed_over` (`sf say`, Ask for changes, the dashboard's Send, the
-  last review's comments sent, `sf quickfix`; SF-328-4; not `sf fix`),
+  last review's comments sent; SF-328-4; not `sf fix`),
   starts the counts again: `stalled_fixes` and
   `gate_stalled` to 0, and the gate budget counts from the tokens used so far (`gate_budget_from`);
   `least_open` stays. After `iteration_limit` the message carries the findings the refused Fix held
@@ -3258,13 +3257,10 @@ leftover worktree directory or registration (`worktree_exists`), runs `git workt
   job's next turn in `working` takes it (after such a cut it can be told twice). "Go on." is refused
   in `working` (`invalid_state`: the agent is already working). In `awaiting_review` the factory
   refuses a message (`invalid_state`): wait until the reviews end.
-- **Quick fix** (SF-313, `sf quickfix <workspace> <ticket> <message...>`, `src/quick-fix.ts`,
-  `src/execution/quick-fix-step.ts`). A small fix to a change waiting for the user is one
+- **Quick fix** (SF-313, `src/quick-fix.ts`, `src/execution/quick-fix-step.ts`). Nothing starts one
+  any more. `sf say` asks for every change. What follows is how a quick fix that was asked for
+  before ends. A small fix to a change waiting for the user is one
   Implementer turn, then MR preparation as after a clean round, without a review round.
-  - *Where.* Only `ready_for_human_review` and `handed_over`; in any other state `invalid_state`
-    "sf quickfix needs ready_for_human_review or handed_over; the job is <state>. Use sf say.", and
-    an empty message is `invalid_content` as for `sf say`. On `handed_over` it is Ask for changes
-    first, as `sf say` is.
   - *The baseline* is the tree the user had: the hand-over's saved commit (`handover.saved`) on
     `handed_over`, the prepared commit on `ready_for_human_review`; without one,
     `quick_fix_unavailable` "The job has no prepared commit to measure a quick fix against. Use sf
@@ -5291,7 +5287,6 @@ action, the same on the board and in the CLI:
 |---|---|---|
 | Hand over to my checkout | `sf handover <ws> <ticket>` | `ready_for_human_review` |
 | Ask for changes | `sf say <ws> <ticket> <message>` | `handed_over` (and today's states) |
-| none, in the terminal alone | `sf quickfix <ws> <ticket> <message>` | `ready_for_human_review`, `handed_over` |
 | Take it back | `sf takeback <ws> <ticket>` | `handed_over` |
 | I opened the MR myself | `sf handed-done <ws> <ticket>` | `handed_over` |
 | Merged — archive (Archive as merged… on a ready and on a pushed job) | `sf handed-done <ws> <ticket> --merged` | `handed_over`, `pushed`, `ready_for_human_review` |

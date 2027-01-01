@@ -1069,7 +1069,7 @@ test('dashboard planner suggestion (SF-427): suggestion-send and suggestion-dism
   });
 });
 
-test('dashboard quickfix (SF-738): no action any more (sf quickfix only): on the local and on the remote port a GET and a POST are an empty 404 for a ready and a handed-over job, nothing is dispatched and the job\'s files stay as they are', async () => {
+test('dashboard quickfix (SF-738): no action any more: on the local and on the remote port a GET and a POST are an empty 404 for a ready and a handed-over job, nothing is dispatched and the job\'s files stay as they are', async () => {
   const remoteOrigin = 'https://pc.tail1234.ts.net';
   const store = await fixture('dash-act-quickfix');
   const fake = fakeActions({ state: 'working', queued: false });

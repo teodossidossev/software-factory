@@ -1,10 +1,10 @@
 // Which lines of a plan a revision keeps (src/plan-protection.ts): the units of a planner's text, with
 // the planner's own list, the decisions of the user and those that can change; the three cases of whose
-// the last word on the text is; and the check that every protected line still stands protected after the
-// edits.
+// the last word on the text is; and the checks that after the edits every protected line still stands
+// protected and no line came into a protected item or paragraph.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { commonPlaces, isOpenDecision, keptIndexes, planUnits, type PlanUnit, protectedIndexes, protectedLines, staysProtected } from '../src/plan-protection.js';
+import { commonPlaces, isOpenDecision, keptIndexes, nothingAdded, planUnits, type PlanUnit, protectedIndexes, protectedLines, readPlannerText, type RevisedLine, staysProtected } from '../src/plan-protection.js';
 import type { LastWord } from '../src/ticket-history.js';
 
 const HEAD = '---\nticket: R-1\ntitle: Revise me\nbase: main\n---\n';
@@ -346,4 +346,75 @@ test('after the edits the protected lines stand among the protected ones, in the
   assert.equal(stays(user, '\n\n## Notes', '\n## Notes', 'unknown'), false);
   // The planner's heading over the user's decisions frees them only in a planner's text.
   assert.equal(stays(user, '- Two rounds.', '### Decisions taken without asking\n- Two rounds.'), true);
+});
+
+const ALL = ['planner', 'other', 'unknown'] as const;
+const PHONES = 'On phones use the wide layout instead.';
+const original = (task: string): RevisedLine[] => task.split('\n').map((text, from) => ({ text, from }));
+// The cases of the last word in which these lines may come above and below the one line of the Task that
+// has this text.
+const mayAdd = (task: string, line: string, below: string[], above: string[] = []): LastWord[] => {
+  const before = original(task);
+  const at = before.findIndex(({ text }) => text === line);
+  assert.ok(at >= 0, line);
+  const fresh = (lines: string[]): RevisedLine[] => lines.map((text) => ({ text }));
+  const after = [...before.slice(0, at), ...fresh(above), before[at]!, ...fresh(below), ...before.slice(at + 1)];
+  return ALL.filter((word) => nothingAdded(readPlannerText(task.split('\n')), word, after));
+};
+
+test('no line comes into what the user decided: an item gets none nested, indented or right under it, nor one indented after a blank line; a paragraph none right above or below it; the next item and a paragraph after a blank line are units of their own', () => {
+  for (const marker of ['-', '1.']) {
+    const item = `${marker} The user chose a compact layout on every screen.`;
+    for (const task of [plan('## Decisions', '', item), plan('## Decisions', '', '- Before.', item, '', 'Last.')]) {
+      for (const added of [[`  - ${PHONES}`], [`   - ${PHONES}`], [`  ${PHONES}`], [PHONES], ['', `  ${PHONES}`], ['', ` ${PHONES}`], [`> ${PHONES}`], ['', '  ## Phones']]) {
+        assert.deepEqual(mayAdd(task, item, added), [], `${item}|${added.join('|')}`);
+      }
+      for (const added of [[`${marker} ${PHONES}`], ['', PHONES], ['', '## Phones', '', PHONES]]) {
+        assert.deepEqual(mayAdd(task, item, added), ALL, `${item}|${added.join('|')}`);
+      }
+      assert.deepEqual(mayAdd(task, item, [], [`${marker} ${PHONES}`]), ALL, item);
+    }
+  }
+  const paragraph = 'The user chose a compact layout on every screen.';
+  const task = plan('## Decisions', '', paragraph);
+  assert.deepEqual([mayAdd(task, paragraph, [PHONES]), mayAdd(task, paragraph, [], [PHONES])], [[], []]);
+  assert.deepEqual([mayAdd(task, paragraph, ['', PHONES]), mayAdd(task, paragraph, [], [PHONES, ''])], [ALL, ALL]);
+  // A table is read as prose.
+  const row = '| The user chose | a compact layout |';
+  assert.deepEqual(mayAdd(plan('## Decisions', '', row, '| --- | --- |', '| Tablets | compact |'), '| Tablets | compact |', ['| Phones | wide |']), []);
+});
+
+test('a line counts as new by where it comes from: a copy of a line of the item and one from elsewhere in the Task are refused, its own lines and blank ones between them are not', () => {
+  const task = plan('## Decisions', '', '- The user chose a compact layout.', '  It is small.', '', '## Notes', '', '  It is wide.');
+  assert.deepEqual(mayAdd(task, '  It is small.', ['  It is small.']), []);
+  assert.deepEqual(mayAdd(task, '  It is small.', [], ['']), ALL);
+  const lines = original(task);
+  const [small, wide] = ['  It is small.', '  It is wide.'].map((text) => lines.findIndex((line) => line.text === text)) as [number, number];
+  const moved = [...lines.slice(0, small + 1), lines[wide]!, ...lines.slice(small + 1, wide), ...lines.slice(wide + 1)];
+  const without = lines.toSpliced(small, 1);
+  for (const word of ALL) {
+    const judged = (after: RevisedLine[]): boolean => nothingAdded(readPlannerText(task.split('\n')), word, after);
+    assert.deepEqual([judged(moved), judged(without), judged(lines)], [false, true, true], word);
+  }
+  // A blank line that goes lets the paragraph below it go on with the item.
+  const goal = plan('## Goal', '', '- The user approved the compact layout.', '', 'The list is sorted by name.');
+  const joined = original(goal).filter(({ from }, index, all) => from === undefined || all[index - 1]?.text !== '- The user approved the compact layout.');
+  assert.equal(joined.length, original(goal).length - 1);
+  assert.deepEqual(ALL.filter((word) => nothingAdded(readPlannerText(goal.split('\n')), word, joined)), []);
+});
+
+test('what gets no line in each case: in a planner\'s text the units that stay word for word; in the two others each item and paragraph of a decisions section too, also one that becomes a heading, but none outside it that only holds a quotation', () => {
+  const task = plan('## Decisions', '', '- The list has one column.', '', 'Two rounds.', '', '## Files', '', '- “Ready first”', '- One file.', '- As approved.');
+  assert.deepEqual(mayAdd(task, '- The list has one column.', [`  ${PHONES}`]), ['planner']);
+  assert.deepEqual(mayAdd(task, 'Two rounds.', [PHONES]), ['planner']);
+  for (const added of [[PHONES, '==='], ['===']]) {
+    assert.deepEqual(mayAdd(task, 'Two rounds.', added), ['planner'], added.join('|'));
+  }
+  for (const line of ['- “Ready first”', '- One file.']) {
+    assert.deepEqual(mayAdd(task, line, [`  ${PHONES}`]), ALL, line);
+  }
+  assert.deepEqual(mayAdd(task, '- As approved.', [`  ${PHONES}`]), []);
+  // A heading is none of these units, but the item that it stands in is one.
+  assert.deepEqual(mayAdd(task, '## Decisions', [PHONES]), ALL);
+  assert.deepEqual(mayAdd(plan('## Notes', '', '- One.', '', '  ### Decisions'), '  ### Decisions', ['', `  ${PHONES}`]), ['planner']);
 });

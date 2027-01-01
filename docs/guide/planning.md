@@ -1215,10 +1215,13 @@ planning:
 - What you decided stays word for word: a decision that says that the user or the owner decided, said,
   answered, wanted, chose, agreed or confirmed it, or that names their yes. So does each list item or paragraph
   with a word of approval, waiver or grant, and each heading of a decisions section. A quotation alone
-  protects nothing there.
+  protects nothing there. Nothing is added to such an item or paragraph either: an answer that puts a line into
+  one is refused. A clarification gets an item or a paragraph of its own.
 - After your own save on the ticket's page all lines of the decisions sections stay as they are, and each list
   item or paragraph with a quotation or a word of approval. A Task that no planner wrote with `write_task` only
-  gets lines added. A missing choice can be added in both.
+  gets lines added. In both, nothing is added to an item or a paragraph of the decisions sections, or to one
+  with a word of approval, waiver or grant: a clarification gets an item or a paragraph of its own. A missing
+  choice can be added in both.
 - A file that a finding names as missing goes into `scope`, when it is an exact path and not a sensitive one.
   An entry that a finding calls unneeded goes out, but never the last one from before. The list has to stand
   on one line, `scope: [a, b]`, and a Task that no planner wrote with `write_task` keeps its list.

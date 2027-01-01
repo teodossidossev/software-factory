@@ -592,6 +592,13 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 > - **What waits as before.** An answer that can lose or delete data, that touches security, permissions or money, that changes the steps of a workflow or who reviews and decides, or that splits the Task. Also recorded rules that contradict each other, and a question that none of the three settles.
 > - **Where.** In every workspace whose settings choose `targeted: true`. A text whose last word is not a planner's, or of which no planner is known, keeps its protection. A missing choice can be added there too.
 
+> Amendment 2027-01-01: Nothing is added to a decision of the user when a plan is revised (SF-756; finding 2 of the audit of that day, `docs/audits/2027-01-01-readiness.md`, with the user's yes to its correction).
+>
+> - **Why.** A targeted revision kept every word of a decision of the user and could still put a line into the same list item, so that the item said something else. Nothing told the user.
+> - **The rule.** An item or a paragraph that stays word for word gets no new line either: none above it, none below it and none nested in it. In a text whose last word is not a planner's, or of which no planner is known, the same holds for every item and paragraph of a decisions section.
+> - **What stays possible.** A choice that is missing gets an item of its own in “Decisions taken without asking”, and a clarification gets an item or a paragraph of its own. A decision in a planner's text that names no person can still get a line more.
+> - **What happens then.** An answer with such a line is refused, as one that changes the decision is, and the finding waits.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

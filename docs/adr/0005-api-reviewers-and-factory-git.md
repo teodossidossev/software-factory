@@ -397,3 +397,18 @@ its own, one after the other, and the factory works after each.
 A document changes with the part that makes it wrong. What `docs/SECURITY.md` and `docs/guide/trust-model.md` say
 about the exception goes with the second part, and the rows of the two limits go with the third. Until then these
 places may still name the command.
+
+## Amendment 2027-01-01 (SF-758): the page of a landed job says who merged it
+
+Finding 1 of the audit of that day (`docs/audits/2027-01-01-readiness.md`), with the user's yes to its
+correction. On the Merge request page the step of the merge was done as "Merge when the checks pass" for every
+merge, also for five that were made outside the factory and have no passing check in its records.
+
+- **Merged by the factory.** The job's log holds the merge that the factory made. The step says that the checks
+  passed, because the factory merges only right after its check of that very change. A check that failed before
+  that one takes nothing away.
+- **Merged outside the factory.** The log holds only that the merge was found on the host. The step says this,
+  and what the last check before it gave: passed, failed, cut short, or none. The card no longer says that the
+  factory landed the change.
+- **Nothing is guessed.** No record is changed afterwards. A check that ends after the merge proves nothing for
+  it and stays in the Stream.

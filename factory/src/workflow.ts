@@ -18,7 +18,7 @@ import { expandOwn, expandStep, missingBindings, ownInputProblems } from './work
 import { insertPlace, isContainer, type Json, messageFieldProblem, OTHER_PLAN_FIELD, valueAt } from './workflow-places.js';
 import { type Anchor, fixTransitions, insertReaders, JobInserts, kindProblems, kindsBeside } from './workflow-readers.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, type Group, isGroup, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, type Group, INERT_LIMIT_NAMES, isGroup, isInertLimit, type Node, overlaySchema, ownWorkflowSchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
   PLAN_REVISION_STAGE, PLANNER_SESSION_POLICY_FIELDS, PLANNER_SESSION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, templateSchema, unwrittenIssues, type WrittenStep,
 } from './workflow-schema.js';
 import {
@@ -357,6 +357,10 @@ function compose(sources: Sources, layer: Layer, hook?: LayerHook): Composed {
   const [shared, own, overlay, over, task] = [upTo(sources.shared, 'shared'), upTo(sources.own, 'own'), upTo(sources.overlay, 'overlay'), upTo(sources.over_default, 'over_default'), upTo(sources.task, 'task')];
   const changed = [shared, own, overlay, over].flatMap((source) => (
     source === undefined ? [] : merge(root as unknown as Template, source, provenance, sources.template.value as Template, source === own || source === over)));
+  // A file can hold these entries. Each file is checked with them, and the workflow has none of them.
+  for (const name of INERT_LIMIT_NAMES) {
+    delete (root as unknown as Template).limits[name];
+  }
   if (task !== undefined) {
     applyTask(root as unknown as Template, task, provenance);
   }
@@ -418,7 +422,7 @@ function build(base: Base, overlay: Source | undefined, task: TaskWorkflow | und
   }
   const { under } = base;
   const { wrote } = last;
-  const limited = [valueAt(template.own?.written, ['limits']), valueAt(base.own?.value, ['limits']), settings?.limits, valueAt(base.over_default?.value, ['limits'])].flatMap((limits) => Object.keys(limits ?? {}));
+  const limited = [valueAt(template.own?.written, ['limits']), valueAt(base.own?.value, ['limits']), settings?.limits, valueAt(base.over_default?.value, ['limits'])].flatMap((limits) => Object.keys(limits ?? {})).filter((name) => !isInertLimit(name));
   return {
     workflow: last.workflow, setIn: last.setIn, id: base.id ?? templateId, template: labelOf(base), ...(isOwn(base) ? { own: true as const } : {}), ...(template.own !== undefined ? { complete: true as const } : {}), ...(shared !== undefined ? { shared: shared.label } : {}), ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
     ...(limited.length > 0 ? { overlayLimits: limited } : {}), ...(under === undefined ? {} : { base: { id: under.id, label: under.source.label, wrote: (path) => wrote(under.source, path) } }),

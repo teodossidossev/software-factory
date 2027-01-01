@@ -162,6 +162,21 @@ test('Check and Save refuse the first fault with its file, line and column: YAML
   }
 });
 
+test('an own file that names a quick fix\'s two sizes, a complete one and one of differences: Check passes it, Save writes it as it is, and its projection is the one of the file without them; a wrong number is refused at its line', async () => {
+  const at = await site('wf-file-sizes');
+  let digest: string | null = null;
+  for (const text of [LOOK, CODE]) {
+    const sized = `${text}limits:\n  quick_fix_max_lines: 60 # ours\n  quick_fix_max_files: 4\n`;
+    const plain = await check(at, text);
+    assert.deepEqual(await check(at, sized), plain);
+    const saved = await save(at, sized, digest);
+    digest = sha(sized);
+    assert.deepEqual([{ valid: true, projection: saved.projection }, saved.sha256, await readFile(at.file, 'utf8')], [plain, digest, sized]);
+    assert.doesNotMatch(JSON.stringify(saved.projection), /quick_fix_max|SF_QUICK_FIX/);
+    await refusedBoth(at, sized.replace('files: 4', 'files: 0'), FILE, sized.split('\n').length - 1, 3, 'Must be at least 1.');
+  }
+});
+
 test('the look at the hooks of a claim\'s snapshot names the binding and what is wrong with its script: missing, then changed; the registered script passes', async () => {
   const at = await site('wf-file-hooks', `schema_version: 1\nextends: classic\n${hooks(sha(HOOK))}steps:\n  implement: {hooks: {before: [lint]}}\n`);
   const { snapshot } = await prepareClaim({ name: 'app', readCheckout: at.root, workCheckout: at.root }, CONFIG, '', undefined, at.root);

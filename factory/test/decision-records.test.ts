@@ -125,8 +125,7 @@ test('the settings allowlist: caps, timeouts, toggles, models and efforts by nam
   const part = configPart(config);
   assert.deepEqual(Object.keys(part).sort(), [
     'check_after_fix_min', 'check_after_start_min', 'claude_review', 'codex_effort', 'codex_model', 'e2e_timeout_ms', 'fix_session', 'gate', 'gate_full_paths_sha256',
-    'gate_level', 'gate_max_rounds', 'gate_max_tokens', 'gate_timeout_ms', 'handoff', 'max_iterations', 'max_jobs', 'max_turns', 'model', 'quick_fix_max_files',
-    'quick_fix_max_lines', 'review', 'review_effort', 'review_max_turns', 'review_model', 'rules_max_bytes', 'sandbox', 'simplify', 'test_lane', 'test_timeout_ms',
+    'gate_level', 'gate_max_rounds', 'gate_max_tokens', 'gate_timeout_ms', 'handoff', 'max_iterations', 'max_jobs', 'max_turns', 'model', 'review', 'review_effort', 'review_max_turns', 'review_model', 'rules_max_bytes', 'sandbox', 'simplify', 'test_lane', 'test_timeout_ms',
     'tool_stall_min', 'turn_limit_continues',
   ]);
   assert.deepEqual([part.max_turns, part.review_model, part.model, part.codex_model, part.gate], [77, 'review-model-x', null, null, false]);
@@ -226,6 +225,27 @@ test('recorded transitions: one row each, a same-state one too, in order; a sett
   assert.deepEqual([recorded[2]!.decided_by, recorded[2]!.command, recorded[2]!.actor], ['command', 'say', 'user']);
   assert.equal(new Set(recorded.map((row) => row.id)).size, 3);
   assert.deepEqual(await pendingNames(w), []);
+  assert.deepEqual(w.logs, []);
+});
+
+test('an older record whose settings hold a quick fix\'s two sizes stays as it is and is read; the next decision gets settings without them', async () => {
+  const w = await world('older-sizes');
+  const config = configPart(loadConfig({ SF_STATE_DIR: w.root, SF_GATE: 'off', SF_QUICK_FIX_MAX_LINES: 'many', SF_QUICK_FIX_MAX_FILES: '9' }));
+  w.settings.config = { ...config, quick_fix_max_lines: 30, quick_fix_max_files: 2 };
+  let job = await transition(w, baseJob('awaiting_review', at(1)), 'needs_human', 'verdict', at(2));
+  const first = join(w.dir, SETTINGS_DIR, 's1.json');
+  const older = await readFile(first);
+  const read = (await currentSnapshot(w.dir))!;
+  assert.deepEqual([read.id, read.settings.config.quick_fix_max_lines, read.settings.config.quick_fix_max_files], ['s1', 30, 2]);
+
+  w.settings.config = config;
+  for (const second of [3, 4]) {
+    job = await transition(w, job, 'needs_human', 'mr_retry', at(second));
+  }
+  assert.deepEqual((await rows(w)).map(({ settings }) => settings), ['s1', 's2', 's2']);
+  assert.deepEqual(await readFile(first), older);
+  assert.deepEqual((await currentSnapshot(w.dir))!.settings.config, config);
+  assert.doesNotMatch(await readFile(join(w.dir, SETTINGS_DIR, 's2.json'), 'utf8'), /quick_fix/);
   assert.deepEqual(w.logs, []);
 });
 

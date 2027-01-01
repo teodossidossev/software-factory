@@ -807,8 +807,6 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_TURN_LIMIT_CONTINUES` | `1` | Continuations the factory sends by itself, per chain of Implementer turns, after a turn that reached `SF_MAX_TURNS` while making progress (SF-069, below); `0` to `10`, `0` stops at the first limit. |
 | `SF_TOOL_STALL_MIN` | `10` | Minutes a Bash call of the Implementer may stay open with no process of its command running before the runner ends the turn and sends the turn's instruction again, once per chain (SF-315, **The stalled command** in section Jobs); `0` to `60`, `0` turns the watch off. |
 | `SF_MAX_ITERATIONS` | `3` | Review rounds without progress a job may have (the job's `stalled_fixes`): a round that asks for a Fix while no fewer blocker and major ledger entries are open than after any earlier such round (the job's `least_open`), or that reopens a fixed or left entry. The round that reaches the limit has its Fix refused (`iteration_limit`, job `needs_human`): its items become open ledger entries, and the stop can be accepted whatever the last verdict (SF-131), with the open findings listed on the Merge request screen. A round that lowers the open findings does not count; the first round that asks for a Fix sets the low. An `sf say` turn does not count, nor a Tests or E2E Fix (SF-128, SF-326, section MR preparation: `TEST_FIX_ROUNDS` and `E2E_FIX_ROUNDS` bound those). The job's `fixes` still counts every Fix section. A job whose Task says `important: true` is never stopped by it. |
-| `SF_QUICK_FIX_MAX_LINES` | `30` | The added plus deleted lines a quick fix's change since the hand-over may have and still skip the review round (`sf quickfix`, Quick fix below); over it, the full loop. |
-| `SF_QUICK_FIX_MAX_FILES` | `2` | The files a quick fix's change since the hand-over may touch and still skip the review round; over it, the full loop. |
 | `SF_CLAUDE` | bundled binary | Absolute path of the Claude Code executable (`pathToClaudeCodeExecutable`). |
 | `SF_MODEL` | unset | Model of every Implementer turn, passed as is as the `model` option of `query()`; unset uses the user's Claude Code default. |
 | `SF_REVIEW` | on | `off` skips the regular review round. A normal published iteration waits in `awaiting_review`, where you can Pause or Abort. |
@@ -1651,7 +1649,9 @@ section states none of them goes on with the settings.
 
 Version 33: a job's `workflow.snapshot.json` may name `quick_fix_max_lines`, `quick_fix_max_files`
 and `tool_stall_minutes` in `resolved_limits`; an older factory's check refuses such a snapshot. Its
-migration from 32 changes nothing, since a job without them goes on with the settings.
+migration from 32 changes nothing, since a job without them goes on with the settings. The two
+`quick_fix_…` names stand only in older snapshots: such a snapshot is read and stays as it is, their
+values have no effect, and a new claim names neither.
 
 Version 34: a step in a job's `workflow.snapshot.json` may hold `title` and `template`, the form of the
 merge request; an older factory's check refuses such a snapshot. Its migration from 33 changes nothing,

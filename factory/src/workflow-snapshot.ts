@@ -18,7 +18,7 @@ import { type BuiltWorkflow, type CapCheck, type CheckedLayer, type Diagnostic, 
 import { place } from './workflow-graph.js';
 import { orderProblems } from './workflow-order.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
-import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, type Step, type Template } from './workflow-schema.js';
+import { declaredLimit, factoryLimit, type Group, isGroup, LIMIT_NAMES, type LimitConfig, type LimitName, type Limits, limitSetting, type LimitValue, SAVED_LIMIT_NAMES, type SavedLimitName, type Step, type Template } from './workflow-schema.js';
 import { type SkillPins, skillPinsProblem, skillPinsSchema } from './workflow-skills.js';
 import { budgetFuseSchema, type FrozenBudgetFuse } from './workflow-budget.js';
 import { type DesignPrinciples, parseDesignPrinciples } from './workflow-principles.js';
@@ -39,8 +39,9 @@ export type WorkflowSnapshotV1 = {
   // SHA-256 of exact UTF-8 bytes by binding ID. Null means the registry supplies no command.
   command_fingerprints: Record<string, string | null>;
   skill_pins?: SkillPins;
-  // Trust only the listed workflow.limits fields as frozen values. Order follows LIMIT_NAMES.
-  resolved_limits?: LimitName[];
+  // Trust only the listed workflow.limits fields as frozen values. Order follows SAVED_LIMIT_NAMES. A
+  // saved snapshot is handed back as it is, also with the names in it that are no limits of a job.
+  resolved_limits?: SavedLimitName[];
   budget_fuse?: FrozenBudgetFuse;
   design_principles?: DesignPrinciples;
 };
@@ -74,8 +75,8 @@ export function claimLimits(loaded: Pick<LoadedWorkflow, 'shared' | 'setIn' | 'o
   return resolveLimits(limits, loaded.overlayLimits ?? [], config, shared);
 }
 
-const resolvedLimitsValid = (value: unknown, limits: Limits): value is LimitName[] => Array.isArray(value) && value.length > 0
-  && canonical(value) === canonical(LIMIT_NAMES.filter((name) => value.includes(name))) && (value as LimitName[]).every((name) => limits[name] !== undefined);
+const resolvedLimitsValid = (value: unknown, limits: Limits): value is SavedLimitName[] => Array.isArray(value) && value.length > 0
+  && canonical(value) === canonical(SAVED_LIMIT_NAMES.filter((name) => value.includes(name))) && (value as SavedLimitName[]).every((name) => limits[name] !== undefined);
 
 const CLASSIC = 'classic';
 const commandMissed = (check: string, step: string, setting: CommandSetting): string => `Every route to a delivery step must run the workspace's ${check}, and one does not: the step ${step} must run ${setting} of workspaces.json, not a command of a workflow file, and no condition may skip it.`;
@@ -249,7 +250,7 @@ export function parseSnapshot(bytes: Buffer, engine?: SnapshotEngine): VerifiedS
     digest: value.digest,
     payload: {
       schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null>,
-      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(limited ? { resolved_limits: resolved as LimitName[] } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}), ...(design !== undefined ? { design_principles: design } : {}),
+      ...(pins?.success === true ? { skill_pins: pins.data } : {}), ...(limited ? { resolved_limits: resolved as SavedLimitName[] } : {}), ...(fuse?.success === true ? { budget_fuse: fuse.data as FrozenBudgetFuse } : {}), ...(design !== undefined ? { design_principles: design } : {}),
     },
   };
 }

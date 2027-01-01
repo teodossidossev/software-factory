@@ -28,7 +28,7 @@ export interface Config {
   // Omitted uses DEFAULT_TOOL_STALL_MIN unless the workflow froze a limit.
   toolStallMin?: number;
   maxIterations: number;
-  // Added plus deleted lines against the hand-over or prepared commit.
+  // No setting changes these two, and no job reads them.
   quickFixMaxLines: number;
   quickFixMaxFiles: number;
   // Undefined uses the SDK's bundled executable.
@@ -103,7 +103,7 @@ export const SOURCED_SETTINGS = [
   'SF_MODEL', 'SF_MAX_TURNS', 'SF_TURN_LIMIT_CONTINUES', 'SF_FIX_SESSION', 'SF_MAX_ITERATIONS', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_REVIEW_MAX_TURNS',
   'SF_CODEX_MODEL', 'SF_CODEX_EFFORT', 'SF_GATE_TIMEOUT_MS', 'SF_GATE_MAX_TOKENS', 'SF_GATE_MAX_ROUNDS', 'SF_TEST_TIMEOUT_MS', 'SF_TEST_LANE', 'SF_E2E_TIMEOUT_MS',
   'SF_HANDOFF', 'SF_TASK_CHECK_AUTO', 'SF_TASK_CHECK_MAX_TURNS', 'SF_TASK_CHECK_CODEX', 'SF_RULES_MAX_BYTES', 'SF_PLANNING_DIR', 'SF_MAX_JOBS', 'SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB',
-  'SF_QUEUE_MIN_DISK_GB', 'SF_DASHBOARD_CHROME', 'SF_SIMPLIFY', 'SF_QUICK_FIX_MAX_LINES', 'SF_QUICK_FIX_MAX_FILES', 'SF_TOOL_STALL_MIN',
+  'SF_QUEUE_MIN_DISK_GB', 'SF_DASHBOARD_CHROME', 'SF_SIMPLIFY', 'SF_TOOL_STALL_MIN',
   'SF_CLAUDE_REVIEW', 'SF_GATE_LEVEL', 'SF_GATE_FULL_PATHS', 'SF_SENSITIVE_PATHS',
 ] as const;
 export type SourcedSetting = (typeof SOURCED_SETTINGS)[number];
@@ -535,8 +535,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     turnLimitContinues: countSetting(env, 'SF_TURN_LIMIT_CONTINUES', 1, 10),
     toolStallMin: countSetting(env, 'SF_TOOL_STALL_MIN', DEFAULT_TOOL_STALL_MIN, 60),
     maxIterations: positiveInteger(env, 'SF_MAX_ITERATIONS', 3),
-    quickFixMaxLines: positiveInteger(env, 'SF_QUICK_FIX_MAX_LINES', DEFAULT_QUICK_FIX_MAX_LINES),
-    quickFixMaxFiles: positiveInteger(env, 'SF_QUICK_FIX_MAX_FILES', DEFAULT_QUICK_FIX_MAX_FILES),
+    quickFixMaxLines: DEFAULT_QUICK_FIX_MAX_LINES,
+    quickFixMaxFiles: DEFAULT_QUICK_FIX_MAX_FILES,
     claudePath,
     sandbox: sandboxSettings(env),
     model: env.SF_MODEL || undefined,

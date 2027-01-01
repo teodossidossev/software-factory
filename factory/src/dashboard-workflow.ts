@@ -187,7 +187,7 @@ export type WorkflowViewConfig = Pick<Config,
   | 'model' | 'maxTurns' | 'turnLimitContinues' | 'fixSession' | 'maxIterations' | 'reviewModel' | 'reviewEffort' | 'reviewMaxTurns' | 'codexModel' | 'codexEffort'
   | 'gateTimeoutMs' | 'gateMaxTokens' | 'gateMaxRounds' | 'testTimeoutMs' | 'testLane' | 'e2eTimeoutMs' | 'handoff' | 'taskCheckAuto' | 'taskCheckMaxTurns'
   | 'taskCheckCodex' | 'rulesMaxBytes' | 'maxJobs' | 'queueMaxLoad' | 'queueMinMemoryGb' | 'queueMinDiskGb' | 'toolStallMin' | 'sources'>
-  & Partial<Pick<Config, 'review' | 'simplify' | 'quickFixMaxLines' | 'quickFixMaxFiles' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
+  & Partial<Pick<Config, 'review' | 'simplify' | 'claudeReview' | 'gateLevel' | 'gateFullPaths' | 'sensitivePaths' | 'gate'>>;
 
 // Without Config.sources, no setting is marked as coming from the environment.
 export function workflowCheckSettings(config: Pick<Config, 'taskCheckAuto' | 'taskCheckCodex' | 'reviewModel' | 'reviewEffort' | 'codexModel' | 'codexEffort' | 'taskCheckMaxTurns' | 'rulesMaxBytes' | 'sources'>): WorkflowCheckSettings {
@@ -490,8 +490,6 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
   SF_QUEUE_MIN_DISK_GB: (config) => config.queueMinDiskGb ?? DEFAULT_QUEUE_MIN_DISK_GB,
   SF_DASHBOARD_CHROME: PRESENCE,
   SF_SIMPLIFY: (config) => (config.simplify === true ? 'on' : 'off'),
-  SF_QUICK_FIX_MAX_LINES: (config) => factoryLimit('quick_fix_max_lines', config),
-  SF_QUICK_FIX_MAX_FILES: (config) => factoryLimit('quick_fix_max_files', config),
   SF_TOOL_STALL_MIN: (config) => factoryLimit('tool_stall_minutes', config),
   SF_CLAUDE_REVIEW: PRESENCE, SF_GATE_LEVEL: PRESENCE, SF_GATE_FULL_PATHS: PRESENCE, SF_SENSITIVE_PATHS: PRESENCE,
 };

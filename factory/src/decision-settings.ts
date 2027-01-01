@@ -51,8 +51,6 @@ export function configPart(config: Config): ConfigPart {
     max_turns: config.maxTurns,
     turn_limit_continues: config.turnLimitContinues,
     max_iterations: config.maxIterations,
-    quick_fix_max_lines: config.quickFixMaxLines,
-    quick_fix_max_files: config.quickFixMaxFiles,
     max_jobs: config.maxJobs,
     review_max_turns: config.reviewMaxTurns,
     gate_max_rounds: config.gateMaxRounds,

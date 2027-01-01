@@ -5,7 +5,13 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-27, [workflow refactor audit](audits/2026-12-27-workflow.md) at
+Last checked: 2027-01-01, [code and project audit](audits/2027-01-01-readiness.md) at
+`e3cc8747`. Of 92 merges, 87 had a recorded pass on the merged tree before the merge.
+The other five archives also showed the merge step as done. A separate test with a simulated
+planner response showed that a targeted revision could extend a user's decision. Both limits
+are described under Open. This audit did not repeat the sandbox experiments.
+
+Before it: 2026-12-27, [workflow refactor audit](audits/2026-12-27-workflow.md) at
 `aba490c6`. The push check reads all effective push addresses. Local paths are allowed and
 project matching ignores port and case. Both hosts have a target check immediately before
 merge. The read and merge are separate requests, so a concurrent change is still possible.
@@ -181,8 +187,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   tests run in a sandbox without network before the MR text is written; a failure sends the job
   back to fix it. The test run cannot change the worktree's `.git`, and a run that changes
   `.claude`, `.mcp.json` or `.codex` fails; so does one where any of them is a link, before it
-  starts. The merge runs them again in the offline command sandbox, on the change merged into the base as
-  it is now; a conflict or a failure refuses the merge, and nothing is merged. A workspace whose
+  starts. The factory checks the change merged into the target. It can reuse a pass for the same
+  tree and command. Otherwise it runs the command in the offline sandbox. A conflict or failed
+  check stops that merge attempt. A separate merge on the host is outside this control. A workspace whose
   own workflow file says `run_on: github` runs the first of the two on GitHub's machines instead:
   with the network, without a secret, with a token that may only read the repository. A change that
   touches `.github` stays here ([The whole test on GitHub's machines](guide/tests-on-github.md)).
@@ -675,6 +682,15 @@ refused), and the factory's test command passed in a sandbox without network on 
 
 ## Open
 
+- **The archive can overstate what passed.** The dashboard marks “Merge when the checks pass”
+  done when it knows the change was merged or archived. A merge found on the host may lack a
+  passing check on the merged tree. A pass during preparation can cover a different tree.
+  For assurance, compare the successful `merge_checked` event with the tree of the actual merge
+  commit and check that the pass came first.
+- **A targeted revision can add words to a protected decision.** In a planner's text the
+  original lines can all survive while a new line in the same item contradicts them. The
+  revision can pass validation without an entry in “Decisions taken without asking”.
+  Review the entire changed item when checking what the revision decided.
 - **A quick fix's lines reach the merge request read by no reviewer but you.** Within its bound
   and away from the sensitive paths, no Claude review and no Codex gate read them. The bound is per
   quick fix, measured from the change you last had: several quick fixes in a row add up.

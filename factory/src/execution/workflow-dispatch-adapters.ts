@@ -127,10 +127,9 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
     // Check parts against the protected base so sensitive paths from lower parts count too.
     return sitsOnPart(job) ? partHandoffSensitive(cwd, targetBranch(job), tip, sensitivePaths) : handoffSensitive(cwd, job.target_commit!, tip, sensitivePaths);
   };
-  // Keep landing recovery ready for the next push. Otherwise a quick fix from handed_over
-  // bypasses the hand-over settings because the user already had the change in the checkout.
+  // Keep landing recovery ready for the next push. Otherwise the settings and the changed paths
+  // decide the hand-over.
   const skip = job.landing_recovery !== undefined ? { code: 'landing_recovery', message: 'The automatic landing pushes the recovered branch; it is not handed over.' }
-    : job.quick_fix?.from === 'handed_over' ? undefined
     : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (off ? handoffOffByWorkflow(job.ticket) : undefined) ?? await sensitive();
   const committed = await ports.steps?.gate(job, 'commit', { status: 'pass' }, { handoverDue: skip === undefined, expect: ['handover'] });
   if (committed?.go === false) return;
@@ -140,8 +139,7 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
     const outcome = await ports.handOver(ready, workspace, content, committed?.attempt);
     // Publish the hand-over outcome even when the gate returns a different outcome.
     // A guarded refusal stops the job without settling the gate.
-    // A quick fix can hand over with the step disabled. In that case the workflow ended at Commit.
-    await (off || (!outcome.ok && builtinRefusalStop(outcome.error)) ? undefined : ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status }));
+    await (!outcome.ok && builtinRefusalStop(outcome.error) ? undefined : ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status }));
     if (outcome.ok) {
       await core.transition(outcome.job, 'handed_over', 'ready', undefined, lines);
       console.log(`${job.workspace}/${job.ticket}: branch ${job.branch} ready (${content.title}), in the checkout`);

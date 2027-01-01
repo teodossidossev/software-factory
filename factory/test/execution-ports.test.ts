@@ -20,6 +20,7 @@ import type { LastReviewComment } from '../src/last-review.js';
 import { REVIEWER } from '../src/review.js';
 import { Core } from '../src/execution/core.js';
 import { moveParts } from '../src/execution/archive.js';
+import { landingEvidence } from '../src/execution/auto-land-eligibility.js';
 import { pendingFixLaunch } from '../src/execution/continuation-effects.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort } from '../src/execution/ports.js';
 import type { RunningReview } from '../src/execution/shared.js';
@@ -45,7 +46,7 @@ import { until } from './support/pause.js';
 import { callSocket } from '../src/ipc.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import type { Launch } from '../src/runner-process.js';
-import { call, codexScript, fakeBwrapBin, fakeCodex, git, newEnv, newRepo, putTask, reviewScript, runCli, runnerPids, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, codexScript, fakeBwrapBin, fakeCodex, git, newEnv, newRepo, putTask, reviewScript, runCli, runnerPids, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
 import { Redactor } from '../src/redact.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { exists } from '../src/execution/shared.js';
@@ -233,12 +234,11 @@ test('the dispatch asks the workflow\'s side before the classic handler runs; an
   await flow.apply({ kind: 'resume', message: '' });
   // A command without a route is refused before its handler runs.
   await assert.rejects(flow.apply({ kind: 'say', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a message here. Nothing was changed.' });
-  await assert.rejects(flow.apply({ kind: 'quick_fix', message: 'x' }), { code: 'invalid_state', message: 'The workflow engine has no route for a quick fix here. Nothing was changed. Send a message instead: sf say app R-1 <message>. The agent reads it while it works.' });
   await flow.apply({ kind: 'move' });
   assert.equal(await flow.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: false }), 'waiting');
   await flow.recover();
   assert.deepEqual(calls.splice(0), [
-    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:checkSend', 'workflow:command:say', 'workflow:move', 'classic:move',
+    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:move', 'classic:move',
     'workflow:limitReset', 'workflow:recover',
   ]);
   // A declared command's decision is the reply: the classic command never runs. A stock edge's
@@ -846,10 +846,8 @@ test('a commit that does not succeed: the gate completes its attempt with that s
   }
 });
 
-test('a successful hand-over whose result cannot be bound: the classic outcome stands (ADR 0006\'s delivery exception) through the real Core.transition: handed_over, its record kept, the run at its completed end', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'sf-execution-handover-'));
-  roots.push(root);
-  // The job's checkout: main, and the job's branch with its one prepared commit.
+// A job's checkout: main, and the job's branch with its one prepared commit.
+async function preparedRepo(root: string, ticket: string): Promise<{ repo: string; target: string }> {
   const repo = join(root, 'repo');
   const git = (...args: string[]): string => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' }).trim();
   await mkdir(repo);
@@ -858,11 +856,18 @@ test('a successful hand-over whose result cannot be bound: the classic outcome s
   git('add', '.');
   git('commit', '-q', '-m', 'base');
   const target = git('rev-parse', 'HEAD');
-  git('checkout', '-q', '-b', 'K-8-x');
+  git('checkout', '-q', '-b', `${ticket}-x`);
   await writeFile(join(repo, 'a.txt'), 'a\n');
   git('add', '.');
-  git('commit', '-q', '-m', 'feat(K-8): Hand it over');
+  git('commit', '-q', '-m', `feat(${ticket}): Hand it over`);
   git('checkout', '-q', 'main');
+  return { repo, target };
+}
+
+test('a successful hand-over whose result cannot be bound: the classic outcome stands (ADR 0006\'s delivery exception) through the real Core.transition: handed_over, its record kept, the run at its completed end', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sf-execution-handover-'));
+  roots.push(root);
+  const { repo, target } = await preparedRepo(root, 'K-8');
   const workspace = { name: 'app', readCheckout: repo, workCheckout: repo, handoff: 'checkout' } as Workspace;
   const config = { stateDir: root, review: true, gate: { on: false }, handoff: 'checkout', sensitivePaths: [] } as unknown as Config;
   const core = new Core(config, async () => workspace, () => undefined, '', { runner: { workspace: 'app', ticket: 'K-8' } });
@@ -1667,7 +1672,7 @@ test('an old run of each kind: the dispatch refuses every request of the runner 
   type Request = Parameters<WorkflowDispatch['apply']>[0];
   // One of each kind: a kind added to RunnerRequest fails the type check here.
   const requests: { [Kind in Request['kind']]: Extract<Request, { kind: Kind }> } = {
-    turn: { kind: 'turn', prompt: 'p' }, say: { kind: 'say', message: 'x' }, quick_fix: { kind: 'quick_fix', message: 'x' }, fix: { kind: 'fix', content: 'x' }, clean: { kind: 'clean', sensitive: [] },
+    turn: { kind: 'turn', prompt: 'p' }, say: { kind: 'say', message: 'x' }, fix: { kind: 'fix', content: 'x' }, clean: { kind: 'clean', sensitive: [] },
     review: { kind: 'review' }, accept: { kind: 'accept' }, settle: { kind: 'settle', id: 'R1', decision: 'accept', note: '' }, simplify: { kind: 'simplify' }, resume: { kind: 'resume', message: '' },
     retry: { kind: 'retry' }, answer: { kind: 'answer', answer: 'yes', text: '', at: '2026-11-08T10:00:00.000Z' }, move: { kind: 'move' }, limit_reset: { kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: true },
     resolve_decision: { kind: 'resolve_decision', request: 'a'.repeat(64), head: null, action: 'stop', payload: null, reason: 'r', actor: 'user' },
@@ -2041,6 +2046,271 @@ test('After an earlier ticket merges, the pass reclaims an eligible part’s che
   await jobs.write(part('R-2', 'handed_over'));
   await pass();
   assert.deepEqual([asked, reads, [...failures]], [['move R-1', 'takeback R-2', 'move R-2'], 2, []]);
+});
+
+// ---------- What an earlier release left of a change it passed on without its reviews ----------
+
+const QUICK = { from: 'handed_over', tree: 'a'.repeat(40), accepted: [] as string[] } satisfies NonNullable<Job['quick_fix']>;
+
+// The job's files as that release left them: quick_fix in job.json, review facts that ask for no reviewer
+// and no stop for the person, and the last review round without a reviewer. The round stays as open or as completed as it was.
+async function asQuickFix(jobs: JobStore, ticket: string, quickFix: NonNullable<Job['quick_fix']> = QUICK): Promise<void> {
+  const current = (await jobs.read('app', ticket))!;
+  await jobs.write({ ...current, quick_fix: quickFix });
+  const path = join(jobs.dir('app', ticket), CHECKPOINT_FILE);
+  const checkpoint = JSON.parse(await readFile(path, 'utf8')) as WorkflowCheckpointV1;
+  Object.assign(checkpoint.context.facts, { claude_review_eligible: false, gate_eligible: false, review_enabled: true, last_review_configured: false });
+  const round = Object.keys(checkpoint.joins ?? {}).filter((id) => checkpoint.attempts[id]?.stepId === 'review_round').sort().at(-1);
+  if (round !== undefined) {
+    const join = checkpoint.joins![round]!;
+    for (const [childId, attempt] of Object.entries(join.childAttempts)) {
+      delete checkpoint.attempts[attempt];
+      delete checkpoint.results[childId];
+    }
+    checkpoint.joins![round] = { plan: { ...join.plan, childIds: [] }, childAttempts: {}, completions: [] };
+  }
+  await writeFile(path, JSON.stringify(checkpoint));
+}
+
+const checkpointIn = async (jobs: JobStore, ticket: string): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+const reviewed = (checkpoint: WorkflowCheckpointV1): Array<Array<[string, string]>> => Object.keys(checkpoint.joins ?? {}).filter((id) => checkpoint.attempts[id]?.stepId === 'review_round').sort()
+  .map((id) => Object.entries(checkpoint.joins![id]!.childAttempts).map(([childId, attempt]): [string, string] => [childId, checkpoint.attempts[attempt]!.disposition]).sort());
+const BOTH_COMPLETED = [['claude_review', 'completed'], ['codex_gate', 'completed']];
+const CLEAN_VERDICT = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+
+// A workspace whose jobs get both reviews, its test command passing.
+async function reviewedEnv(name: string, ticket: string, extra: Record<string, string> = {}): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; repo: string; jobs: JobStore }> {
+  const env = await newEnv(name, { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex, SF_SIMPLIFY: 'off', ...extra });
+  const repo = await newRepo(env, `${name}-repo`, false, 'echo all tests passed');
+  await putTask(env, repo, ticket, 'Rename');
+  return { env, repo, jobs: new JobStore(env.state) };
+}
+
+// sf serve and the job's runner end at once, as in a crash, and nothing of the runner is left.
+async function crash(served: Awaited<ReturnType<typeof serve>>, dir: string): Promise<void> {
+  const runner = Number((await readFile(lockPath(dir), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-runner, 'SIGKILL');
+  await until('the runner to end', async () => !(await exists(`/proc/${runner}`)));
+}
+
+for (const how of ['pickup', 'resume'] as const) {
+  test(`an open review round that an earlier release left without a reviewer gets both reviewers on ${how === 'pickup' ? 'pickup after a crash' : 'Resume from a pause'}, and a blocking finding takes the ordinary Fix`, { timeout: 300_000 }, async () => {
+    const ticket = how === 'pickup' ? 'L-1' : 'L-2';
+    const { env, jobs } = await reviewedEnv(`old-round-${how}`, ticket);
+    await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' } }, mrTurn(ticket)]);
+    const finding = { output: { verdict: 'fix', summary: 'Wrong number.', items: [{ path: 'a.txt', problem: 'It says 1.', expected: 'It says 2.', severity: 'major' }], accepted_sensitive: [] } };
+    // The first review of each kind is cut; the change was never judged.
+    await reviewScript(env, [{ delayMs: 120_000, ...CLEAN_VERDICT }, finding, CLEAN_VERDICT]);
+    await codexScript(env, [{ delayMs: 120_000, ...CLEAN_VERDICT }, CLEAN_VERDICT, CLEAN_VERDICT]);
+    const counted = async (name: string): Promise<number> => Number(await readFile(join(env.home, `${name}.count`), 'utf8').catch(() => '0'));
+    let served = await serve(env);
+    try {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await until('both reviewers to start', async () => (await counted('fake-review')) === 1 && (await counted('fake-codex')) === 1, 60_000);
+      if (how === 'pickup') {
+        await crash(served, jobs.dir('app', ticket));
+      } else {
+        const paused = await runCli(env, ['pause', 'app', ticket]);
+        assert.equal(paused.code, 0, paused.stderr);
+        await until('the runner to end', async () => (await runnerPids(jobs.dir('app', ticket))).length === 0);
+      }
+      await asQuickFix(jobs, ticket);
+      const left = (await jobs.read('app', ticket))!;
+      assert.deepEqual([left.paused?.from ?? left.state, left.iteration, reviewed(await checkpointIn(jobs, ticket))], ['awaiting_review', 1, [[]]]);
+      if (how === 'pickup') {
+        served = await serve(env);
+      } else {
+        const resumed = await runCli(env, ['resume', 'app', ticket]);
+        assert.equal(resumed.code, 0, resumed.stderr);
+      }
+      await waitFor(served, ticket, 'ready_for_human_review', 2);
+    } finally {
+      await stop(served);
+    }
+    assert.deepEqual(reviewed(await checkpointIn(jobs, ticket)), [BOTH_COMPLETED, BOTH_COMPLETED]);
+    assert.deepEqual([await counted('fake-review'), await counted('fake-codex')], [3, 3]);
+    const first = (await jobs.readReview('app', ticket, 1))!;
+    assert.deepEqual(['verdict' in first ? first.verdict : first, (await jobs.read('app', ticket))!.fixes], ['fix', 1]);
+  });
+}
+
+test('a working job with quick_fix and a one-line change takes the ordinary review, and a path that the old field accepted is asked again', { timeout: 300_000 }, async () => {
+  const { env, jobs } = await reviewedEnv('old-working', 'L-3');
+  const line = { write: { 'package.json': '{"name":"app"}\n' } };
+  await script(env, [{ delayMs: 120_000, ...line }, line, { waitFile: 'fix.go', text: 'The file is needed.' }, mrTurn('L-3')]);
+  // Nobody accepts package.json in the first round.
+  const accepted = { output: { ...CLEAN_VERDICT.output, accepted_sensitive: ['package.json'] } };
+  await reviewScript(env, [CLEAN_VERDICT, accepted]);
+  await codexScript(env, [CLEAN_VERDICT, accepted]);
+  let served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-3' });
+    await turnsStarted(env, 1);
+    await crash(served, jobs.dir('app', 'L-3'));
+    await asQuickFix(jobs, 'L-3', { ...QUICK, accepted: ['package.json'] });
+    assert.equal((await jobs.read('app', 'L-3'))!.state, 'working');
+    served = await serve(env);
+    await turnsStarted(env, 3);
+    // The field was there for the whole round that asked for the Fix.
+    const fixing = (await jobs.read('app', 'L-3'))!;
+    assert.deepEqual([fixing.quick_fix?.accepted, fixing.state, fixing.fixes], [['package.json'], 'working', 1]);
+    await writeFile(join(env.home, 'fix.go'), '');
+    await waitFor(served, 'L-3', 'ready_for_human_review', 2);
+  } finally {
+    await stop(served);
+  }
+  assert.deepEqual(reviewed(await checkpointIn(jobs, 'L-3')), [BOTH_COMPLETED, BOTH_COMPLETED]);
+  assert.match((await jobs.readFix('app', 'L-3', { kind: 'iteration', n: 1 }))!, /package\.json/);
+  const events = (await readFile(jobs.eventsPath('app', 'L-3'), 'utf8')).trim().split('\n').map((each) => JSON.parse(each) as { type?: string });
+  assert.deepEqual(events.filter(({ type }) => type === 'quick_fix'), []);
+});
+
+test('with reviews off a job with quick_fix that waits for its review stays there: no reviewer, no preparation', { timeout: 300_000 }, async () => {
+  const { env, jobs } = await reviewedEnv('old-off', 'L-4', { SF_REVIEW: 'off', SF_GATE: 'off' });
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('L-4')]);
+  const dir = jobs.dir('app', 'L-4');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-4' });
+    await waitFor(served, 'L-4', 'awaiting_review', 1);
+    await until('the runner to end', async () => !(await exists(lockPath(dir))));
+  } finally {
+    await stop(served);
+  }
+  const ordinary = await checkpointIn(jobs, 'L-4');
+  await asQuickFix(jobs, 'L-4');
+  const run = await runCli(env, ['run', 'app', 'L-4']);
+  assert.equal(run.code, 0, run.stderr);
+  const after = (await jobs.read('app', 'L-4'))!;
+  assert.deepEqual([after.state, after.iteration, after.prepared_commit, await readFile(join(env.home, 'fake-claude.count'), 'utf8'), after.quick_fix], ['awaiting_review', 1, null, '1', QUICK]);
+  // The run stands where any job with reviews off waits for the person.
+  const waiting = await checkpointIn(jobs, 'L-4');
+  assert.deepEqual([waiting.position, waiting.joins, waiting.context.facts], [ordinary.position, ordinary.joins, ordinary.context.facts]);
+});
+
+test('a job with quick_fix in preparation goes on there without a new round, runs the configured last review, and its round is no proof for an automatic landing', { timeout: 300_000 }, async () => {
+  const { env, repo, jobs } = await reviewedEnv('old-preparing', 'L-5', { SF_GATE: 'off' });
+  const skill = join(env.home, 'team-review');
+  await mkdir(skill, { recursive: true });
+  await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\n# Team review\n\nRead every changed line.\n');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, last_review_skill: skill, test_command: 'echo all tests passed' } } }, env.config);
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { delayMs: 120_000, ...mrTurn('L-5') }, mrTurn('L-5')]);
+  await reviewScript(env, [CLEAN_VERDICT, { waitFile: 'read.go', output: { summary: 'Nothing to say.', comments: [] } }]);
+  const reviews = async (): Promise<string> => readFile(join(env.home, 'fake-review.count'), 'utf8').catch(() => '0');
+  const dir = jobs.dir('app', 'L-5');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-5' });
+    await turnsStarted(env, 2);
+    const paused = await runCli(env, ['pause', 'app', 'L-5']);
+    assert.equal(paused.code, 0, paused.stderr);
+    await until('the runner to end', async () => (await runnerPids(dir)).length === 0);
+    // The earlier release had run no review of this iteration.
+    await asQuickFix(jobs, 'L-5');
+    const iteration = jobs.iterationDir('app', 'L-5', 1);
+    await Promise.all((await readdir(iteration)).filter((name) => /^(review|gate)\./.test(name)).map((name) => rm(join(iteration, name), { recursive: true })));
+    const resumed = await runCli(env, ['resume', 'app', 'L-5']);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    await until('the last review to start', async () => (await reviews()) === '2', 60_000);
+    assert.deepEqual((await jobs.read('app', 'L-5'))!.quick_fix, QUICK);
+    await writeFile(join(env.home, 'read.go'), '');
+    await waitFor(served, 'L-5', 'ready_for_human_review', 1);
+    assert.deepEqual([await exists(join(iteration, 'last-review.json')), await jobs.readReview('app', 'L-5', 1), reviewed(await checkpointIn(jobs, 'L-5'))], [true, undefined, [[]]]);
+  } finally {
+    await stop(served);
+  }
+  const ready = (await jobs.read('app', 'L-5'))!;
+  assert.equal(await reviews(), '2');
+  const workspace = await resolveWorkspace('app', env.config);
+  assert.equal(await landingEvidence(jobs, ready, workspace, ready.prepared_commit!), 'the Claude review of the iteration has no clean result');
+});
+
+test('a job with quick_fix from handed_over whose workspace has the hand-over off: Commit ends at ready_for_human_review with the workspace\'s own reason, and nothing is handed over', async () => {
+  const { root, jobs, ports } = await workflowPorts();
+  Object.assign(ports.settings.config, { review: true, gate: { on: false }, handoff: 'checkout', sensitivePaths: [] });
+  const { repo, target } = await preparedRepo(root, 'L-6');
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo, handoff: 'off' } as Workspace;
+  const preparing = job('L-6', { state: 'preparing_mr', iteration: 1, worktree: repo, base_commit: target, target_commit: target, quick_fix: QUICK });
+  await jobs.write(preparing);
+  await frozen(jobs, 'L-6');
+  const held = await tryLock(lockPath(jobs.dir('app', 'L-6')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, preparing);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const position = { stepId: 'commit', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', []);
+    await readyStep({
+      store: ports.store, settings: { config: ports.settings.config, resolve: async () => workspace }, lastFiles: async () => [], sessions: { live: new Map() }, steps: new WorkflowSteps(ports), handOver: async () => assert.fail('no hand-over'),
+    }, preparing, repo, workspace, 'feat(L-6): Rename\n\nThe change.\n');
+    const ready = (await jobs.read('app', 'L-6'))!;
+    assert.deepEqual([ready.state, ready.handoff_skipped], ['ready_for_human_review', {
+      code: 'handoff_off', message: 'L-6: ready; hand-over off for this workspace (handoff "off" in workspaces.json)',
+    }]);
+    const ended = (await store.load())!;
+    assert.deepEqual([ended.position.stepId, ended.results.handover], ['commit', undefined]);
+  } finally {
+    await held.held.release();
+  }
+});
+
+// Pickup of a job that waits for its review, its lock held by this process.
+const pickUp = (ports: WorkflowPorts, ticket: string): Promise<void> => new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket }), async () => undefined).recover();
+
+test('an old round that lacks a reviewer keeps the one that ended with its result, gets only the missing one, and a second pickup adds nothing', async () => {
+  const { jobs, ports } = await workflowPorts();
+  const { current, children, group, store, release } = await atHookedReview(ports, jobs, 'L-7', false);
+  try {
+    await store.completeChild(group, { stepId: 'codex_gate', attempt: children.codex_gate!, status: 'pass', findings: [] }, [], { codex: 500 });
+    const path = join(jobs.dir('app', 'L-7'), CHECKPOINT_FILE);
+    const old = JSON.parse(await readFile(path, 'utf8')) as WorkflowCheckpointV1;
+    delete old.attempts[children.claude_review!];
+    old.joins![group] = { ...old.joins![group]!, plan: { ...old.joins![group]!.plan, childIds: ['codex_gate'] }, childAttempts: { codex_gate: children.codex_gate! } };
+    Object.assign(old.context.facts, { claude_review_eligible: false, gate_eligible: false, review_enabled: true });
+    await writeFile(path, JSON.stringify(old));
+    await jobs.write({ ...current, quick_fix: QUICK });
+    await pickUp(ports, 'L-7');
+    const once = (await store.load())!;
+    const round = once.joins![group]!;
+    assert.deepEqual([once.position.attempt, round.plan.childIds, round.childAttempts.codex_gate, round.completions], [group, ['claude_review', 'codex_gate'], children.codex_gate, old.joins![group]!.completions]);
+    assert.deepEqual([once.attempts[round.childAttempts.claude_review!]!.disposition, once.attempts[children.codex_gate!]!.disposition, once.results.codex_gate], ['active', 'completed', old.results.codex_gate]);
+    assert.deepEqual([once.context.facts.claude_review_eligible, once.context.facts.gate_eligible, once.context.facts.review_enabled], [true, true, true]);
+    await pickUp(ports, 'L-7');
+    assert.deepEqual((await store.load())!.joins, once.joins);
+  } finally {
+    await release();
+  }
+});
+
+test('an old round that ended without a reviewer opens again while the job waits for its review, and never once its preparation began', async () => {
+  for (const state of ['awaiting_review', 'preparing_mr'] as const) {
+    const { jobs, ports } = await workflowPorts();
+    const ticket = state === 'awaiting_review' ? 'L-8' : 'L-9';
+    const { current, group, store, release } = await atHookedReview(ports, jobs, ticket, false);
+    try {
+      await asQuickFix(jobs, ticket);
+      const passed = await new WorkflowSteps(ports).gate((await jobs.read('app', ticket))!, 'review', { status: 'pass' }, { expect: ['clean'] });
+      assert.equal(passed.go, true, JSON.stringify(passed));
+      // The earlier release saved its own facts at that gate.
+      await asQuickFix(jobs, ticket);
+      await jobs.write({ ...current, state, quick_fix: QUICK });
+      const before = (await store.load())!;
+      assert.deepEqual([before.attempts[group]!.disposition, before.position.stepId === 'review_round'], ['completed', false]);
+      await pickUp(ports, ticket);
+      const after = (await store.load())!;
+      const rounds = Object.keys(after.joins!).filter((id) => after.attempts[id]!.stepId === 'review_round').sort();
+      if (state === 'preparing_mr') {
+        assert.deepEqual([rounds, after.joins![group]!.plan.childIds], [[group], []]);
+        continue;
+      }
+      assert.deepEqual([rounds.length, after.position], [2, { stepId: 'review_round', attempt: rounds[1] }]);
+      assert.deepEqual([after.joins![group]!.plan.childIds, reviewed(after)[1]], [[], [['claude_review', 'active'], ['codex_gate', 'active']]]);
+    } finally {
+      await release();
+    }
+  }
 });
 
 test('StatusPart is built from its ports alone: status lists the store\'s jobs and reads one through the job store port', async () => {

@@ -116,7 +116,7 @@ export class LastReviewStep {
 
   // Call under the runner lock. If true, wait for the review to resume MR preparation.
   async holds(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean, reached?: string): Promise<boolean> {
-    if (startRun && job.quick_fix === undefined) {
+    if (startRun) {
       await this.start(job, reached);
     }
     const run = this.#runs.get(keyOf(job));

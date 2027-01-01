@@ -81,7 +81,7 @@ export const ACTION_DECIDERS: Readonly<Record<JobAction, Decider>> = {
   mr_retry: command('retry'), ready: 'rule', move: 'unknown', hand_over: 'unknown', take_back: command('takeback'),
   push: 'unknown', pushed_by_user: 'unknown', marked_done: 'unknown', abort: command('abort'), pause: command('pause'),
   resume: 'unknown', park: 'rule', limit_reset: 'timer', fix: 'unknown', say: command('say', 'user'),
-  ask_for_changes: 'unknown', quick_fix: command('quickfix', 'user'), recover_landing: 'rule',
+  ask_for_changes: 'unknown', recover_landing: 'rule',
   stop_step: 'rule', retry_step: command('retry'), answer_step: command('answer', 'user'), complete: 'rule',
 };
 

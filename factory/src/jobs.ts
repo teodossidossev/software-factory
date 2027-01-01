@@ -64,7 +64,7 @@ export { LIMIT_RETRY_MS } from './usage-limit.js';
 export const JOB_ACTIONS = [
   'create', 'launch', 'recover', 'repair_handover', 'publish', 'mr_turn_end', 'review_retry', 'go_on', 'verdict', 'prepare_mr',
   'tests', 'mr_retry', 'ready', 'move', 'hand_over', 'take_back', 'push', 'pushed_by_user', 'marked_done', 'abort', 'pause', 'resume', 'park',
-  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing', 'stop_step', 'retry_step', 'answer_step', 'complete',
+  'limit_reset', 'fix', 'say', 'ask_for_changes', 'recover_landing', 'stop_step', 'retry_step', 'answer_step', 'complete',
 ] as const;
 export type JobAction = (typeof JOB_ACTIONS)[number];
 
@@ -128,7 +128,6 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('fix', ['awaiting_review', 'needs_human', 'ready_for_human_review'], ['working', 'needs_human']),
   ...rows('say', ['awaiting_review', 'needs_human', 'ready_for_human_review', 'handed_over'], ['working']),
   ...rows('ask_for_changes', ['handed_over'], ['needs_human']),
-  ...rows('quick_fix', ['ready_for_human_review', 'handed_over'], ['working']),
   ...rows('recover_landing', ['pushed'], ['working']),
 ].map((row) => Object.freeze(row)));
 
@@ -287,6 +286,7 @@ export const jobSchema = z.strictObject({
   workflow_decision: z.string().min(1).optional(),
   // Replay checks this marker for the continuation key and effect ID (`<kind>:<selector>`).
   continuation_write: z.strictObject({ continuation: z.string().min(1), effect: z.string().min(1) }).optional(),
+  // Left by an earlier release. It stays readable and decides no review.
   quick_fix: quickFixSchema.optional(),
   clean: cleanSchema.optional(),
   // A null `fix_parent_sha` means the recovery merge is pending. The push must match the saved MR.

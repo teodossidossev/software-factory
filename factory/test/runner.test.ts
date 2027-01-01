@@ -17,7 +17,9 @@ import type { Config } from '../src/config.js';
 import { verifiedScreenshots } from '../src/dashboard-screenshots.js';
 import { DECISIONS_FILE } from '../src/decision-records.js';
 import { iterationLimitMessage } from '../src/execution/turns.js';
-import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { journaledEvent, withJournal } from '../src/execution/continuation-journal.js';
+import { applyContinuation } from '../src/execution/workflow-continuations.js';
+import { checkpointStore, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
 import type { Workspace } from '../src/registry.js';
 import { type FakeChromeMode, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
@@ -36,7 +38,8 @@ import { batchId, requestId } from '../src/workflow-decision-records.js';
 import { readWorkflowConfirmation } from '../src/workflow-confirmation.js';
 import { ARBITER_RULES_VERSION } from '../src/workflow-arbiter.js';
 import { buildWorkflow } from '../src/workflow.js';
-import { readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { QUICK_FIX_LEAD } from '../src/prompts.js';
+import { positionOf, readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { jobActions, stopFields } from '../src/stops.js';
 import { markerPath, writeMarker } from '../src/update.js';
 import { authorizedAccept } from '../src/execution/workflow-dispatch-recovery.js';
@@ -712,13 +715,112 @@ test('a Say taken off the queue is held (mode 0600, never taken twice) with its 
   assert.deepEqual([await heldSays(dir), (await takeRequest(dir))?.id], [[], id]);
   await retireSay(dir, id);
   assert.deepEqual([await heldSays(dir), await heldSay(dir, id), await hasRequests(dir)], [[], undefined, false]);
-  // A quick fix is held alike, and goes back on the queue as the quick fix it is.
-  const quick = await enqueue(dir, { kind: 'quick_fix', message: 'Fix it.' });
-  await takeRequest(dir);
-  const { message, kind } = (await heldSay(dir, quick))!;
-  assert.deepEqual([await heldSays(dir), message, kind], [[quick], 'Fix it.', 'quick_fix']);
-  await requeueSay(dir, quick);
-  assert.deepEqual(await takeRequest(dir), { id: quick, request: { kind: 'quick_fix', message: 'Fix it.' } });
+});
+
+// A request of the kind quick_fix, as an earlier release queued it.
+const quickFixRequest = (message: string): RunnerRequest => ({ kind: 'quick_fix', message }) as unknown as RunnerRequest;
+
+test('an old quick_fix request is taken and held as a message in its place in the queue, with its ID, its bytes and their SHA-256; undelivered it is applied once under its own ID, delivered it is retired and never applied', async () => {
+  const env = await newEnv('runner-quick-held');
+  const dir = join(env.state, 'jobs', 'app', 'U-1');
+  await mkdir(dir, { recursive: true });
+  const id = await enqueue(dir, quickFixRequest('Fix it.'));
+  const later = await enqueue(dir, { kind: 'say', message: 'And this.' });
+  const bytes = await readFile(join(dir, 'queue', `${id}.json`));
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  assert.deepEqual(await takeRequest(dir), { id, request: { kind: 'say', message: 'Fix it.' } });
+  assert.deepEqual(await heldSay(dir, id), { request_id: id, sha256, message: 'Fix it.', kind: 'say' });
+  assert.deepEqual(await readFile(join(dir, 'queue', `.say-${id}.json`)), bytes);
+  // A runner that finds it held without proof puts it back and applies it once, before the later message.
+  const taken: Array<[RunnerRequest, string | undefined]> = [];
+  const work = { idle: true, apply: async (request: RunnerRequest) => void taken.push([request, sayScope.getStore()]), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined };
+  await runJob(dir, work);
+  assert.deepEqual(taken, [[{ kind: 'say', message: 'Fix it.' }, id], [{ kind: 'say', message: 'And this.' }, later]]);
+  const line = (value: Record<string, unknown>): string => `${JSON.stringify({ ts: now(), iteration: 2, ...value })}\n`;
+  await writeFile(join(dir, 'events.jsonl'), [id, later].map((each) => line({ prompt: 'Fix it.', by: 'user', say: sayMarker(each, undefined) })).join('') + line({ message: { type: 'assistant', message: { content: [] } } }));
+  await runJob(dir, work);
+  assert.deepEqual([taken.length, await heldSays(dir), (await heldSay(dir, id, true))?.sha256, await readFile(join(dir, 'queue', `.said-${id}.json`))], [2, [], sha256, bytes]);
+});
+
+// A job that is ready behind one clean round, its server stopped and its runner gone. The next turn
+// changes one line.
+async function readyForOldRequest(name: string): Promise<{ env: Env; jobs: JobStore; dir: string }> {
+  const env = await newEnv(name, { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, `${name}-repo`, false, 'echo all tests passed');
+  await putTask(env, repo, 'Q-1', 'Rename');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('Q-1'), { write: { 'a.txt': '2\n' }, text: 'told' }, mrTurn('Q-1')]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await codexScript(env, [clean, clean]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'Q-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'Q-1' });
+    await until('the job to be ready', async () => (await jobs.read('app', 'Q-1'))?.state === 'ready_for_human_review');
+    await until('the runner to end', async () => !(await exists(lockPath(dir))));
+  } finally {
+    await stop(served);
+  }
+  assert.equal((await codexLog(env)).length, 1);
+  return { env, jobs, dir };
+}
+
+const eventsIn = async (dir: string): Promise<Array<Record<string, any>>> =>
+  (await readFile(join(dir, 'events.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, any>);
+
+test('an old quick_fix request that waits for a ready job reaches the Implementer as a message with the ordinary words, is recorded as one, and its one-line change takes the ordinary review', async () => {
+  const { env, jobs, dir } = await readyForOldRequest('runner-quick-queued');
+  const id = await enqueue(dir, quickFixRequest('Write 2 there.'));
+  const run = await runCli(env, ['run', 'app', 'Q-1']);
+  assert.equal(run.code, 0, run.stderr);
+  const job = (await jobs.read('app', 'Q-1'))!;
+  assert.deepEqual([job.state, job.iteration, job.quick_fix, (await codexLog(env)).length], ['ready_for_human_review', 2, undefined, 2]);
+  const events = await eventsIn(dir);
+  const sent = events.filter((event) => typeof event.say === 'string' && event.say.startsWith(`say: ${id}`));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.prompt, /^Write 2 there\.\n/);
+  assert.ok(!sent[0]!.prompt.includes(QUICK_FIX_LEAD));
+  assert.deepEqual(events.filter((event) => event.type === 'user_action' && event.action === 'say').map((event) => event.request), [id]);
+  assert.deepEqual(events.filter((event) => event.type === 'quick_fix'), []);
+  assert.equal((await rows(dir)).filter((row) => row.action === 'say').length, 1);
+  assert.deepEqual([await heldSays(dir), (await heldSay(dir, id, true))?.message], [[], 'Write 2 there.']);
+});
+
+test('an old quick_fix request cut after its asked event and before its prompt: pickup sends the person\'s words once as a message, keeps that event and adds no say event, and retires the request with the bytes the checkpoint bound', async () => {
+  const { env, jobs, dir } = await readyForOldRequest('runner-quick-cut');
+  const job = (await jobs.read('app', 'Q-1'))!;
+  const ports = { store: { jobs }, settings: { config: { stateDir: env.state } } } as unknown as WorkflowPorts;
+  const id = await enqueue(dir, quickFixRequest('Write 2 there.'));
+  const bytes = await readFile(join(dir, 'queue', `${id}.json`));
+  // What the earlier release had written: the request bound, its decision applied and its event tagged.
+  const key = await withLock(lockPath(dir), async () => {
+    await takeRequest(dir);
+    const { sha256 } = (await heldSay(dir, id))!;
+    const store = await checkpointStore(ports, job);
+    const checkpoint = (await store.load())!;
+    const at = `command:say:${checkpoint.position.attempt}`;
+    const stop = { code: 'ready_for_human_review', message: 'The job was ready for the user\'s review.' };
+    const decision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0 as const, kind: 'back' as const, to: 'fix', rule: { kind: 'entry' as const } };
+    await store.stageContinuation(at, { action: 'say', original_stop: stop, continued_at: null, route: 'workflow', decision, destination_attempt: null, input: { request_id: id, sha256 },
+      intent: { iteration: job.iteration, effects: [{ kind: 'say', selector: id, input_sha256: sha256, done: false }] } });
+    await withJournal(jobs, env.state, job, at, () => journaledEvent(jobs, job, 'user_action/say', () => ({ ts: now(), iteration: job.iteration, type: 'quick_fix', action: 'asked', from: 'ready_for_human_review' })),
+      () => applyContinuation(ports, job, at));
+    return at;
+  });
+  const asked = (await eventsIn(dir)).filter((event) => event.type === 'quick_fix');
+  assert.deepEqual(asked.map((event) => [event.action, event.continuation, event.effect]), [['asked', key, 'event:user_action/say']]);
+  const run = await runCli(env, ['run', 'app', 'Q-1']);
+  assert.equal(run.code, 0, run.stderr);
+  const after = (await jobs.read('app', 'Q-1'))!;
+  assert.deepEqual([after.state, after.iteration, after.quick_fix, (await codexLog(env)).length], ['ready_for_human_review', 2, undefined, 2]);
+  const events = await eventsIn(dir);
+  const sent = events.filter((event) => event.by === 'user' && typeof event.prompt === 'string');
+  assert.deepEqual(sent.map((event) => event.say), [sayMarker(id, key)]);
+  assert.match(sent[0]!.prompt, /^Write 2 there\.\n/);
+  assert.deepEqual(events.filter((event) => event.type === 'quick_fix'), asked);
+  assert.deepEqual(events.filter((event) => event.type === 'user_action' && event.action === 'say'), []);
+  assert.equal(typeof (await checkpointIn(dir)).continuations![key]!.continued_at, 'string');
+  assert.deepEqual([await heldSays(dir), await readFile(join(dir, 'queue', `.said-${id}.json`))], [[], bytes]);
 });
 
 test('a held Say counts as delivered only by its own marker (its request\'s ID, a continuation\'s ID too when bound) in a user prompt the session ran, never by its text; an earlier runner\'s undelivered Say goes back on the queue and is applied once under its own ID, a delivered one is retired', async () => {

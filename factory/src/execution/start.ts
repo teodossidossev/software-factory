@@ -249,10 +249,10 @@ export class StartPart {
     await this.#store.transition({ ...job, worktree: madeWorktree(job) ? job.worktree : null }, 'failed', 'recover', { code: 'serve_restarted', message: 'sf serve restarted while the job was starting.' });
   }
 
-  // Quick fixes can resume with reviews off. A gate-only round can resume if it has no gate
-  // record yet or if it needs to publish the outcome of an existing verdict.
+  // With reviews off nothing resumes. A gate-only round can resume if it has no gate record yet
+  // or if it needs to publish the outcome of an existing verdict.
   async resumable(job: Job): Promise<boolean> {
-    if (job.state !== 'awaiting_review' || job.iteration === 0 || (!this.#settings.config.review && job.quick_fix === undefined)) {
+    if (job.state !== 'awaiting_review' || job.iteration === 0 || !this.#settings.config.review) {
       return false;
     }
     const gate = await this.#store.jobs.readGate(job.workspace, job.ticket, job.iteration);

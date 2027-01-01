@@ -3,6 +3,7 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dashboardEligiblePaths } from '../dashboard-screenshots.js';
+import type { Config } from '../config.js';
 import { readOwnFile } from '../decision-settings.js';
 import { claudeReviews, type Job, type JobStore } from '../jobs.js';
 import { matchesOwnFiles } from '../own-files.js';
@@ -26,25 +27,25 @@ import { stepOf } from './workflow-hooks.js';
 import { lastReviewTriageDue, triageStep, type VerifiedReview } from './workflow-last-review-triage.js';
 import type { StepOutcome, Boundary } from './workflow-dispatch-steps.js';
 
+// The facts that decide which reviews a round gets, and whether it waits for the person instead.
+export const reviewFacts = (config: Pick<Config, 'review' | 'gate'>, job: Job): Record<'claude_review_eligible' | 'gate_eligible' | 'review_enabled', boolean> =>
+  ({ claude_review_eligible: config.review && claudeReviews(job), gate_eligible: config.gate.on, review_enabled: config.review });
+
 // Require dashboard screenshots if the changed paths cannot be read.
-// A published quick fix skips the review steps and bypasses the manual review stop.
 // In a row after Implement a change is due only behind the last step that runs, whichever step asked for
 // it, also by a failed command or a No. A reader that failed stops the job, so none is due there.
 export async function gateFacts(ports: WorkflowPorts, job: Job, outcome: StepOutcome, boundary: Boundary, stop: ClassicStop, at?: { workflow: EffectiveWorkflow; checkpoint: WorkflowCheckpointV1 }): Promise<Record<string, boolean>> {
   const { config } = ports.settings;
   const workspace: Partial<Workspace> = (await ports.settings.resolve?.(job.workspace).catch(() => undefined)) ?? {};
   const screenshots = await dashboardEligiblePaths(ports.store.jobs, job, { name: job.workspace, product: workspace.product }).then((paths) => paths.length > 0, () => true);
-  const small = job.quick_fix !== undefined;
   const facts: Record<string, boolean> = {
     dashboard_screenshots_required: screenshots,
     fix_due: ((boundary === 'review' || boundary === 'skill') && outcome.status === 'findings') || ((boundary === 'tests' || boundary === 'e2e') && outcome.status === 'fail'),
-    claude_review_eligible: !small && config.review && claudeReviews(job),
-    gate_eligible: !small && config.gate.on,
-    review_enabled: small || config.review,
+    ...reviewFacts(config, job),
     simplify_due: job.simplify_iteration === job.iteration,
     tests_configured: workspace.testCommand !== undefined,
     e2e_configured: workspace.e2eCommand !== undefined,
-    last_review_configured: !small && (await lastReviewSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket), workspace.lastReviewSkill)) !== undefined,
+    last_review_configured: (await lastReviewSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket), workspace.lastReviewSkill)) !== undefined,
     handover_due: stop.handoverDue === true, last_review_triage_due: at !== undefined && lastReviewTriageDue(at.workflow, at.checkpoint), ...(await designFacts(ports.store.jobs, job)),
   };
   const row = at === undefined || boundary !== 'skill' ? undefined : rowEnd(at.workflow, at.checkpoint, at.checkpoint.position.stepId, { status: outcome.status, findings: outcome.findings ?? [] }, facts);

@@ -1,13 +1,12 @@
-// User messages, quick fixes, and last-review choices.
-// The runner rechecks messages and quick fixes before sending them.
+// User messages and last-review choices. The runner rechecks messages before sending them.
 import type { ImageRef } from '../attachments.js';
 import { FactoryError } from '../errors.js';
 import { checkBranchFree } from '../handoff.js';
 import { type Job, type JobState, now, statesWith } from '../jobs.js';
 import { checkLastReviewSend, dismissShownComments, sendShownComments } from '../last-review-choices.js';
 import { heldBackNote, type LedgerEntry, reopenedNote, settle } from '../ledger.js';
-import { factoryPrompt, quickFixNote } from '../prompts.js';
-import { quickFixBaseline, quickFixRecord, withoutQuickFix } from '../quick-fix.js';
+import { factoryPrompt } from '../prompts.js';
+import { withoutQuickFix } from '../quick-fix.js';
 import { DENIED_TOOLS } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import type { ImplementerSession } from '../session.js';
@@ -19,10 +18,9 @@ import { pendingFixBlock } from './prompts.js';
 import { exists } from './shared.js';
 import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { guardedChange, refuseAtHookStop } from './workflow-hook-holds.js';
-import { quickFixLimits } from './workflow-step-model.js';
 import { readersBlock } from './workflow-step-control.js';
 import { sayEvidence } from './continuation-effects.js';
-import { journaledEvent, journaledJobWrite, journaledLedger, journalOf } from './continuation-journal.js';
+import { journaledJobWrite, journaledLedger, journalOf } from './continuation-journal.js';
 import { planSay, recordSay, recordSettle } from '../user-actions.js';
 import { atHeldStep, heldPreparation, rerunHeldRound } from './agent-holds.js';
 import { atGuardedStop } from './workflow-guarded-decisions.js';
@@ -32,12 +30,6 @@ const LIMIT_STOPS: readonly string[] = ['iteration_limit', 'gate_rounds', 'gate_
 
 // Replay can continue the message after Ask for changes has cleared the handover record.
 const askBegun = (job: Job): boolean => journalOf(job) !== undefined && (job.handover?.step === 'asking' || (job.state === 'handed_over' && job.handover === undefined));
-
-const quickFixBegun = (job: Job): boolean => journalOf(job) !== undefined && job.quick_fix !== undefined;
-
-// Replay the quick fix as a regular reviewed turn if the job stopped or is working without
-// its quick-fix record. An earlier replay may have cleared that record before it was interrupted.
-const asMessage = (job: Job): boolean => journalOf(job) !== undefined && (job.state === 'needs_human' || (job.state === 'working' && job.quick_fix === undefined));
 
 interface Reopens { id: string; note: string }
 
@@ -125,19 +117,6 @@ export class UserTurns {
     }
   }
 
-  checkQuickFix(job: Job, message: string): void {
-    const begun = quickFixBegun(job);
-    if (!begun && job.state !== 'ready_for_human_review' && job.state !== 'handed_over') {
-      throw new FactoryError('invalid_state', `sf quickfix needs ready_for_human_review or handed_over; the job is ${job.state}. Use sf say.`);
-    }
-    this.checkSay(job, message);
-    if (!begun) quickFixBaseline(job);
-  }
-
-  quickFixInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#userTurn(workspaceName, ticket, message, true);
-  }
-
   // Reopening a risk requires a continuation journal so replay can finish both the ledger write
   // and the message after a cut.
   async sayInRunner(workspaceName: string, ticket: string, message: string, reopens?: Reopens): Promise<{ state: JobState; queued: boolean }> {
@@ -145,25 +124,18 @@ export class UserTurns {
       throw new FactoryError('invalid_state', 'This risk could not be reopened. Nothing was changed. Send sf settle again.');
     }
     const retry = (await heldPreparation(this.#store.jobs, await this.#store.jobs.read(workspaceName, ticket), message)) ? this.#peers.mr.retryMrInRunner : undefined;
-    return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false, reopens) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
+    return retry === undefined ? this.#userTurn(workspaceName, ticket, message, reopens) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
   }
 
-  // Read the quick-fix baseline before Ask for changes or reopen clears it.
-  // With a journal, save the baseline with the first such write so replay can find it.
-  #userTurn(workspaceName: string, ticket: string, message: string, asked: boolean, reopens?: Reopens): Promise<{ state: JobState; queued: boolean }> {
+  #userTurn(workspaceName: string, ticket: string, message: string, reopens?: Reopens): Promise<{ state: JobState; queued: boolean }> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       let job = await this.#store.job(workspaceName, ticket);
-      const quick = asked && !asMessage(job);
-      if (quick) {
-        this.checkQuickFix(job, message);
-      } else {
-        this.checkSay(job, message);
-        // Another message may have moved the job past the review that Send showed.
-        // A journaled replay can find the job working because its own message moved it there.
-        await (job.state === 'working' && journalOf(job) !== undefined ? undefined : checkLastReviewSend(this.#store.jobs, job, message));
-        const rerun = atHeldStep(job) || atGuardedStop(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;
-        if (rerun !== undefined) return rerun;
-      }
+      this.checkSay(job, message);
+      // Another message may have moved the job past the review that Send showed.
+      // A journaled replay can find the job working because its own message moved it there.
+      await (job.state === 'working' && journalOf(job) !== undefined ? undefined : checkLastReviewSend(this.#store.jobs, job, message));
+      const rerun = atHeldStep(job) || atGuardedStop(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;
+      if (rerun !== undefined) return rerun;
       const code = job.state === 'needs_human' ? job.error?.code ?? '' : '';
       // Reset the turn limits on an ask_interrupted replay, just as on its first handover request.
       const restarts = LIMIT_STOPS.includes(code) || job.state === 'ready_for_human_review' || job.state === 'handed_over' || (code === 'ask_interrupted' && journalOf(job) !== undefined);
@@ -175,8 +147,6 @@ export class UserTurns {
         : reopens !== undefined && reopened !== undefined ? reopenedNote(reopened, reopens.id, job.iteration) : '';
       const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = restarts ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
       const workspace = this.#sessions.live.get(`${workspaceName}/${ticket}`)?.workspace ?? (await this.#settings.resolve(workspaceName));
-      const record = !quick ? undefined : quickFixBegun(job) ? job.quick_fix : await quickFixRecord(job, workspace.workCheckout, await this.#store.jobs.readMeta(workspaceName, ticket, job.iteration));
-      if (record !== undefined && journalOf(job) !== undefined) job = { ...job, quick_fix: record };
       if (job.handover !== undefined && (job.state === 'handed_over' || job.handover.step === 'asking')) {
         job = await this.#peers.handover.askForChanges(job, workspace);
       }
@@ -192,13 +162,12 @@ export class UserTurns {
       });
       let said: string | undefined;
       // What a row of readers asked for opens this message's own turn.
-      const row = quick ? undefined : await this.#host.rowFix(withoutQuickFix(job));
+      const row = await this.#host.rowFix(withoutQuickFix(job));
       if (row !== undefined) {
         said = job.state === 'working' ? undefined : row.job.updated_at;
         job = row.job;
-      } else if (!quick && (await this.#host.resumeFix(withoutQuickFix(job)))) {
+      } else if (await this.#host.resumeFix(withoutQuickFix(job))) {
         // Start a saved Fix first so this message queues behind it.
-        // Clear the quick-fix record with the Fix's state change so a replay sees it cleared.
         job = await this.#store.job(workspaceName, ticket);
         if (restarts) {
           job = { ...job, ...restart };
@@ -220,17 +189,8 @@ export class UserTurns {
       const queued = session.busy;
       const change = job.task_sha256 === undefined ? undefined : await this.#peers.control.taskChange(workspace, job);
       job = await this.#peers.start.syncTask(workspace, job);
-      let text = note === '' ? message : `${message}\n\n${note}`;
-      if (record !== undefined) {
-        const { iteration } = job;
-        if (job.state !== 'working') {
-          await journaledEvent(this.#store.jobs, job, 'user_action/say', () => ({ ts: now(), iteration, type: 'quick_fix', action: 'asked', from: record.from }));
-          job = await this.#store.transition({ ...job, ...restart, quick_fix: record }, 'working', 'quick_fix');
-        }
-        // Give the Implementer the same limits used to judge whether the fix needs review.
-        const { maxLines, maxFiles } = await quickFixLimits(this.#holdPorts(), job);
-        text = `${message}\n\n${quickFixNote(maxLines, maxFiles)}`;
-      } else if (job.state !== 'working') {
+      const text = note === '' ? message : `${message}\n\n${note}`;
+      if (job.state !== 'working') {
         const { login_retries: _retries, ...renewed } = job;
         const stopped = job.state === 'needs_human' && job.error?.code === LOGIN_EXHAUSTED_CODE && job.error.message === LOGIN_EXHAUSTED_MESSAGE ? renewed : job;
         job = await this.#store.transition({ ...withoutQuickFix(stopped), ...restart }, 'working', 'say');
@@ -250,9 +210,9 @@ export class UserTurns {
       // Pass the message separately when prepending a block so the Stream shows the user's text
       // and the findings they are sending, without the factory's Fix or the earlier results.
       // Stage the Say record before sending so replay can record that same action.
-      if (!quick) await planSay(workspaceName, ticket, job.iteration, said, free);
+      await planSay(workspaceName, ticket, job.iteration, said, free);
       session.send(factoryPrompt(this.#host.withChange(withBlocks, ticket, change), ticket, job.iteration + 1, this.#host.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, row?.images, 'user', before.length === 0 ? undefined : text, sayEvidence());
-      if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
+      await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });
   }

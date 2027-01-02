@@ -32,6 +32,7 @@ The index of `docs/`. Start with the [user guide](guide/README.md).
 | [0006](adr/0006-workflow-engine.md) | A workflow engine runs the steps of a job, written in one YAML file | accepted |
 | [0007](adr/0007-one-bar-above-every-page.md) | One bar above every page of the dashboard, and fewer pages under it | accepted |
 | [0008](adr/0008-watcher.md) | A watcher says why a job was expensive or stopped, and proposes what to change | accepted |
+| [0009](adr/0009-news-for-the-chat.md) | The factory tells the coordinating chat what is new | accepted |
 
 ## History
 

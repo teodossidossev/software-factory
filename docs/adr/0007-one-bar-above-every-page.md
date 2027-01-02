@@ -44,3 +44,18 @@ page. Last the Board without Home.
   New ticket with a workflow chosen. The old addresses still open the settings. Every other workflow of
   the list has a page of its own with its steps and its file, to read. Import, a new workflow, its
   editing and its deletion are later pieces of work.
+
+## Amendment 2027-01-02: Stats says whose the actions were
+
+The user's decision. Stats counts messages, settled findings and accepts for each landed ticket, and calls them
+“Your actions”. Nearly all of them come from the coordinating chat: of the 59 commands to this repository's jobs
+between 27 December and 1 January one was the user's.
+
+- **The number is called “Actions per landed ticket”.** What it counts stays the same.
+- **It says how many were the user's and how many the coordinator's**, on the tile's line in the tables, in the
+  chart, in the weeks and in a ticket. So every week shows whether the factory needs the coordinator less.
+- **The factory records since 2026-12-24 who sent a command.** An action without such a record stands as “not
+  recorded”.
+- **Quick fixes are the one exception to “No number that either page showed goes away”.** Nobody can ask for one
+  any more (ADR 0005, SF-755 to SF-761). They still count in the sums, and they are named only where there were
+  some. “0 quick fixes” goes.

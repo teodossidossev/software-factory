@@ -64,6 +64,10 @@ rule changes, change it here, through a pull request like any other change.
   2. Before the text goes into `.software-factory/`: its form, its scope and its quoted test titles by
      script, then the factory's own plan-check prompt on Codex, about a minute. Correct what it finds
      there, so that the official check runs once.
+     **A trial since 2027-01-02 (the user's decision):** the next ten tickets of this repository go in
+     with their first text, after the scripts for form, scope and titles alone. No check of yours runs
+     before the official one, and you write again only when the factory leaves a finding to a person.
+     Then report how often a person was needed, what it cost, and whether the quality fell.
   3. After two official checks that are not ready, put the open findings to the user.
 - **A prepared change for a large or mechanical Task.** Codex writes it in a worktree of yours on
   today's main; you run its tests, and the whole suite once on GitHub. The Task's text does not name

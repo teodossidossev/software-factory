@@ -346,6 +346,14 @@ export const COORDINATOR_COMMANDS = {
     description: 'The chat\'s link, kept in the coordinator\'s state: an https://claude.ai/ URL only; --clear removes it',
     run: (_s, words, flags) => setLink(serveStateDir(), textOrClear(words, flags, 'link')),
   },
+  // Loaded on demand: coordinator-news.ts needs the Board's readers, which need the command table. No page
+  // shows what it remembers, so ipc-handlers.ts exempts it from coordinator change events.
+  coordinatorNews: {
+    name: 'coordinator news', args: [], flags: ['--look', '--all'], openWhileUpdating: true,
+    description: 'What is new for the coordinator in all workspaces, each piece told once, the oldest first: landings, jobs that stand still, plans that need somebody, failed starts from the queue, tickets that wait for the coordinator\'s text; "nothing new" without any. --look remembers nothing as told; --all prints everything that holds now, told or not, and remembers it as told',
+    refuse: (_args, { look, all }) => (look === true && all === true ? 'coordinator news takes --look or --all, not both.' : undefined),
+    run: async (serve, _words, { look, all }) => (await import('./coordinator-news.js')).coordinatorNews(serve, serveStateDir(), all === true ? 'all' : look === true ? 'look' : 'new'),
+  },
   // This read-only wait stays exempt from coordinator change events in ipc-handlers.ts.
   coordinatorWaitRequest: {
     name: 'coordinator wait-request', args: [], flags: ['--timeout N'],
@@ -382,5 +390,6 @@ export const COORDINATOR_ANSWERS: ReadonlyArray<[Command, (result: Result) => An
   [COORDINATOR_COMMANDS.coordinatorAsk, (result) => ({ lines: [String(result.id)], failed: false })],
   [COORDINATOR_COMMANDS.coordinatorAnswered, stateAnswer],
   [COORDINATOR_COMMANDS.coordinatorLink, stateAnswer],
+  [COORDINATOR_COMMANDS.coordinatorNews, (result) => ({ lines: result.lines as string[], failed: false })],
   [COORDINATOR_COMMANDS.coordinatorWaitRequest, waitAnswer],
 ];

@@ -1,4 +1,4 @@
-// sf wait checks local records before pinging sf serve so a slow ping cannot delay them.
+// sf wait checks local records before asking sf serve so a slow answer cannot delay them.
 // Checks that finish at or after the deadline leave their conditions open.
 // The first poll with a match prints every match from that poll.
 // A timeout prints every condition as open.
@@ -27,10 +27,13 @@ import { updateMarked } from './update.js';
 
 export const POLL_MS = 5_000;
 export const PING_MS = 1_000;
+// News reads far more than a ping. Its limit stays under POLL_MS so the polls keep their pace.
+export const NEWS_MS = 4_000;
+export const NEWS_EVERY_MS = 15_000;
 export const WAIT_TIMEOUT_EXIT = 3;
 
 const TICKET_VERBS = ['stopped', 'ready', 'landed', 'checked', 'idle', 'completed'] as const;
-const BARE_VERBS = ['held', 'updated'] as const;
+const BARE_VERBS = ['held', 'updated', 'news'] as const;
 type TicketVerb = (typeof TICKET_VERBS)[number];
 type BareVerb = (typeof BARE_VERBS)[number];
 
@@ -547,6 +550,20 @@ class Looker {
     }
   }
 
+  // --look leaves the news untold, so the chat that reads it after the wait still gets it.
+  async news(at: string, limitMs: number): Promise<Look> {
+    if (limitMs <= 0) {
+      return undefined;
+    }
+    try {
+      const response = await callSocket(this.#state, { command: socketName(COMMANDS.coordinatorNews), args: ['--look'] }, { timeoutMs: limitMs });
+      const news = response.ok && isObject(response.result) ? response.result.news : undefined;
+      return Array.isArray(news) && news.length > 0 ? { ticket: '-', state: 'new', time: at } : undefined;
+    } catch { // failed or timed-out request, as during a restart: keep the condition open
+      return undefined;
+    }
+  }
+
   look(condition: Condition, at: string): Promise<Look> {
     if ('any' in condition) {
       return this.#anyStopped();
@@ -596,6 +613,8 @@ export async function waitCommand(args: readonly string[], options: WaitOptions 
   const deadline = timeoutMin === undefined ? undefined : clock.now() + timeoutMin * 60_000;
   const expired = (): boolean => deadline !== undefined && clock.now() >= deadline;
   const pings = conditions.flatMap((condition, index) => (condition.verb === 'updated' ? [index] : []));
+  const wantsNews = conditions.some((condition) => condition.verb === 'news');
+  let newsAsked: number | undefined;
   for (;;) {
     const start = clock.now();
     if (expired()) {
@@ -606,16 +625,31 @@ export async function waitCommand(args: readonly string[], options: WaitOptions 
     const at = utc(start);
     const looks: Look[] = conditions.map(() => undefined);
     for (const [index, condition] of conditions.entries()) {
-      if (condition.verb !== 'updated' && !expired()) {
+      if (condition.verb !== 'updated' && condition.verb !== 'news' && !expired()) {
         const look = await looker.look(condition, at);
         looks[index] = expired() ? undefined : look;
       }
     }
-    if (pings.length > 0 && !expired()) {
-      const limitMs = deadline === undefined ? PING_MS : Math.min(PING_MS, deadline - clock.now());
-      // A late ping cannot discard another ping that finished in time.
-      const answers = await Promise.all(pings.map(() => looker.updated(at, limitMs).then((look) => (expired() ? undefined : look))));
+    // Counted from request to request: the local looks before each can take different times.
+    const now = clock.now();
+    const asksNews = wantsNews && (newsAsked === undefined || now - newsAsked >= NEWS_EVERY_MS);
+    if ((pings.length > 0 || asksNews) && !expired()) {
+      const within = (ms: number): number => (deadline === undefined ? ms : Math.min(ms, deadline - clock.now()));
+      // A late answer cannot discard another one that came in time.
+      const inTime = (look: Look): Look => (expired() ? undefined : look);
+      if (asksNews) {
+        newsAsked = now;
+      }
+      const [news, ...answers] = await Promise.all([
+        asksNews ? looker.news(at, within(NEWS_MS)).then(inTime) : undefined,
+        ...pings.map(() => looker.updated(at, within(PING_MS)).then(inTime)),
+      ]);
       pings.forEach((index, n) => (looks[index] = answers[n]));
+      conditions.forEach((condition, index) => {
+        if (condition.verb === 'news') {
+          looks[index] = news;
+        }
+      });
     }
     const matches = conditions.flatMap((condition, index) => {
       const look = looks[index];

@@ -51,7 +51,7 @@ export function socketHandler(options: SocketHandlerOptions): IpcHandler {
     if ((command.name.startsWith('queue ') && command !== COMMANDS.queueList) || command === COMMANDS.planApprove || refreshed) {
       options.onQueueChange();
     }
-    if (command.name.startsWith('coordinator ') && command !== COMMANDS.coordinatorWaitRequest) {
+    if (command.name.startsWith('coordinator ') && command !== COMMANDS.coordinatorWaitRequest && command !== COMMANDS.coordinatorNews) {
       options.onCoordinatorChange();
     }
     return result;

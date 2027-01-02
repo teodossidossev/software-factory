@@ -55,8 +55,9 @@ bin/sf coordinator status [text...] [--clear]  # what the coordinator does now (
 bin/sf coordinator ask <text...>  # a question that waits for the user's answer (at most 1,000 characters, 10 open: too_many_questions); prints its id, q1, q2, ...; needs sf serve
 bin/sf coordinator answered <id>  # take the answered question off the card (unknown_question for an id not open); needs sf serve
 bin/sf coordinator link <url> | --clear  # the chat's link for Open the chat: an https://claude.ai/ URL only (bad_link otherwise); --clear removes it; needs sf serve
+bin/sf coordinator news [--look|--all]  # what is new in all workspaces since this was asked last, one line each, the oldest first, or "nothing new" (section Coordinator state): landings, jobs that stand still, plans that need somebody, failed starts from the queue, tickets that wait for the coordinator's text; --look remembers nothing as told; --all prints everything that holds now, told or not, and remembers it as told; both together: usage exit 2; answers during an update too; needs sf serve
 bin/sf coordinator wait-request [--timeout N]  # wait until a status is asked for (POST api/coordinator/request) and print "status requested at <time>" (exit 0; an open request answers at once, an expired one does not count); --timeout N gives up after N seconds (0 looks once): "no status request before the timeout", exit 3; exit 1 when sf serve is not running, updating or stops while it waits (serve_stopping); for a background task of the coordinator's session; writes nothing; needs sf serve
-bin/sf wait <condition>... [--timeout <minutes>]  # wait until a job, a Task check, the run queue or sf serve reaches a state (section sf wait): stopped, ready, landed, checked, idle <workspace>/<ticket> (stopped also any), held, updated; prints the matches, exit 0; --timeout: the open conditions, exit 3; usage exit 2; writes nothing; needs sf serve only for updated
+bin/sf wait <condition>... [--timeout <minutes>]  # wait until a job, a Task check, the run queue or sf serve reaches a state (section sf wait): stopped, ready, landed, checked, idle <workspace>/<ticket> (stopped also any), held, updated, news; prints the matches, exit 0; --timeout: the open conditions, exit 3; usage exit 2; writes nothing; needs sf serve only for updated and news
 bin/sf norms [workspace]          # the norms in force (section Norms): each value of norms.json with its source (default, file or workspace), then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf checks [workspace]         # the rule checks (section Rule checks): each workspace's rules of checks.json with kind, pattern or limit, paths and message, then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf vision                     # the stored visions (section Vision): one row per workspace and language with its files and last put; needs sf serve
@@ -286,13 +287,15 @@ token, with an unusable one, or with `SF_DASHBOARD=off`, the line is left out.
 ### sf wait
 
 `sf wait <condition>... [--timeout <minutes>]` waits until a job, a Task check, the run queue or
-`sf serve` reaches the state the coordinator waits for. Each verb and its operand are separate
+`sf serve` reaches the state the coordinator waits for, or until there is news to tell. Each verb and its operand are separate
 arguments; the operand is `<workspace>/<ticket>`. The whole command is checked before the first
 look: a malformed condition or timeout, an unregistered workspace, or for `checked` a Task file
 that does not exist prints the usage to stderr and exits 2. The conditions are looked at at once,
 then every five seconds (counted from the start of the look before), on the records as they are
-at that look: the local records first, in argument order, then the ping of `updated`, so a slow
-ping never holds up a local look. The wait writes nothing.
+at that look: the local records first, in argument order, then the ping of `updated` and the
+question of `news` together, so a slow answer never holds up a local look. `news` is asked at the
+first look and then at most every 15 seconds, once for all `news` conditions of the command. The
+wait writes nothing.
 
 | Condition | Matches | State printed | Time printed |
 |---|---|---|---|
@@ -305,6 +308,7 @@ ping never holds up a local look. The wait writes nothing.
 | `idle <workspace>/<ticket>` | the job is `needs_human`, `paused`, `waiting_limit`, `ready_for_human_review`, `handed_over`, `pushed`, `completed`, `aborted` or `failed`; or it has no current job | the job's state, or `gone` | its `updated_at`, or the look's time for `gone` |
 | `held` | the run queue is held by hand (saved in `queue.json`) or by a job parked on a usage limit, as `sf queue list` shows | `saved` (also when both apply), else `usage_limit` | the look's time |
 | `updated` | no updating marker, before the ping and once it is answered, and `sf serve` answers the ping (its smoke may still run) | `up` | the look's time |
+| `news` | `sf coordinator news --look` has news (section Coordinator state); it stays untold | `new` | the look's time |
 
 The first look with a match prints one line per matching condition, in argument order, and exits
 0. Each line is `<condition>`, a tab, the ticket as `<workspace>/<ticket>` (the matched job's for
@@ -329,7 +333,8 @@ updated	-	open	2026-05-01T08:30:00.000Z
 
 The local conditions go on through a restart of `sf serve`. A ping that fails or is not answered
 within one second (or the time left before the deadline, when shorter) is closed and leaves
-`updated` open for the next look. A record that cannot be read or parsed leaves its condition
+`updated` open for the next look. In the same way a question of `news` that fails or is not answered
+within four seconds (or the time left) leaves `news` open until it is asked again. A record that cannot be read or parsed leaves its condition
 open and prints one stderr line naming it by its path in the state directory and the error, once
 per record and error; it never ends the wait by itself. That covers a `job.json` (named the same
 whichever condition read it), `queue.json`, a check record that is not a finished check of that
@@ -1483,7 +1488,8 @@ In this order:
    install, then `sf update --abandon`".
 3. **The gates while the marker exists.** `sf serve` refuses every socket command and every
    dashboard POST that changes something with `update_in_progress` before it does anything; Pause
-   (the update's own tool), `mr-status`, the reads (`ping`, `queue-list`, `serve-busy`) and
+   (the update's own tool), `mr-status`, the reads (`ping`, `queue-list`, `serve-busy`),
+   `sf coordinator news` and
    `planner-changed` (the planning copy's hooks telling the open pages) still answer. `sf check-task` and `sf attach`, which run in their own processes, refuse too. The
    background work skips, never as an error: the run queue's pass starts no ticket and applies no
    usage-limit reset (its reset timer is armed again, so a parked job stays in `waiting_limit`); an
@@ -7676,7 +7682,8 @@ A request for a status comes from `POST api/coordinator/request` (**Asking for a
   only, `POST api/coordinator/request` (**Asking for a status**), both in `sf serve`, one write at a
   time. The commands run over its socket like the other writing commands; without a running `sf serve` they
   fail as the others do, and while `sf update` drains or builds the writes are refused
-  (`update_in_progress`; the read `sf coordinator` answers). The bounds: a status of at most 2,000
+  (`update_in_progress`; the read `sf coordinator` answers, and `sf coordinator news` answers and
+  remembers what it told, in a file of its own: **News**). The bounds: a status of at most 2,000
   characters (several lines in one quoted argument, its line breaks kept; no stdin form; a text
   that starts with "-" goes after `--`) and a question of at most 1,000 (`too_long`; an empty one is `bad_request`), 10 open
   questions (`too_many_questions`); `answered` of an id not open is `unknown_question`. The link is
@@ -7688,7 +7695,8 @@ A request for a status comes from `POST api/coordinator/request` (**Asking for a
   write of `sf coordinator`, and after a `POST api/coordinator/request` that opened a request,
   `sf serve` marks the change feed's `coordinator` kind. Every open page gets a `coordinator` event
   (no data) and reads `GET api/coordinator` again. The stream sends one on every connect, so the
-  page reads when it opens and on reconnect. `sf coordinator` prints a status's further
+  page reads when it opens and on reconnect. Writing `coordinator-news.json` (**News**) sends no
+  `coordinator` event: no page shows it. `sf coordinator` prints a status's further
   lines under its first, indented by 8 spaces (the width of `status: `).
 - **Connected**: the Board counts the coordinator as connected while its status's time parses and is
   at most 2 hours old, and no request for a status newer than that status has waited 2 minutes or
@@ -7711,6 +7719,34 @@ A request for a status comes from `POST api/coordinator/request` (**Asking for a
   from `api/coordinator`; a request unanswered 2 minutes by the page's clock makes the coordinator
   disconnected for the Board (**Connected**) until the next status. A page whose clock is skewed from
   `sf serve`'s decides early or late; `sf serve`'s own 2 minutes decide whether a new request opens.
+- **News**: `sf coordinator news` prints what holds now in any workspace and was not told yet
+  (`docs/adr/0009-news-for-the-chat.md`), the oldest first: the local time, two spaces,
+  `<workspace>/<ticket>`, two spaces, the words; without news, `nothing new`. `--look` prints the same and
+  remembers nothing; `--all` prints everything that holds now, told or not, and remembers it as told. Of a
+  message or an error only the first line counts. The title is the Board's: the branch for a job
+  without one.
+
+  | What holds now | Time | Words |
+  |---|---|---|
+  | a landing of the last 72 hours, as the Board shows it (read at most once a minute) | its merge time | `landed: ` and the title |
+  | a current job that is `needs_human`, `paused`, `waiting_limit`, `ready_for_human_review`, `handed_over`, `pushed`, `completed`, `aborted` or `failed` and with which the factory does not go on by itself | its `updated_at` | the state, the stop's code where there is one, `: ` and why the factory does not land it, or the stop's message, or else the title |
+  | a queued plan whose reason not to start does not pass by itself | the end of its last check, or else the last write of its Task file | that reason |
+  | a start from the queue that failed | when it failed | `start failed: ` and its message |
+  | a ticket outside the queue, without a current job or with one that became `pushed`, `completed`, `aborted` or `failed` before this check began, whose check of the present text has ended | the end of that check | `plan ready`, `plan not ready: 1 blocker, 2 major`, or `plan check failed: ` and its error |
+  | a Task file with the line `## Status: waiting for the Context owner`, also when its `builds_on` or `continues` is invalid | the last write of its Task file | `waits for the coordinator: ` and the title |
+
+  The factory goes on by itself with a job that has landed or whose landing is under way, with one
+  that the running update paused (not after `rollback_failed`, nor when the updater died in
+  `building` or `restart_pending`: then a person has to help), and with one that waits for its
+  automatic landing. These reasons of a queued plan pass by themselves: `plan being checked`,
+  `plan not checked`, `plan revising`, `plan revision retry pending`, `plan revised 1/3` and
+  `forced after 1 revision: 1 major`. What was told and still holds stands in
+  `${SF_STATE_DIR}/coordinator-news.json`, mode 0600, written atomically before the answer:
+  `{ version: 1, told: [{ workspace, ticket, time, words }] }`. News is the same when all four fields
+  are. What no longer holds leaves the file with the next call that remembers. With a missing or
+  unusable file nothing was told. The calls run one after another. What a reader of the Board
+  skips is missing in the answer and is told later, for a second time if need be. A reader that fails ends the
+  command with its error, and nothing is remembered.
 
 ### Phone and tablet
 

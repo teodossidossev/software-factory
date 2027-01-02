@@ -11,6 +11,7 @@ import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { UsageError } from '../src/commands.js';
+import { FactoryError } from '../src/errors.js';
 import { listenSocket, socketPath } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, statesWith } from '../src/jobs.js';
 import { QueueStore } from '../src/queue.js';
@@ -69,9 +70,11 @@ interface FakeTime {
 
 // sf wait in this process on env's state and config with a fake clock from START: each sleep moves it
 // by the time asked (recorded in sleeps), then runs the next step. A wait that sleeps more than
-// maxPolls times fails.
-async function wait(env: Env, args: string[], steps: Array<() => Promise<unknown>> = [], options: { maxPolls?: number; time?: FakeTime; sleeps?: number[] } = {}): Promise<Waited> {
+// maxPolls times fails. onReport runs inside the local look that reports an unreadable record, so a
+// test can let that look take time.
+async function wait(env: Env, args: string[], steps: Array<() => Promise<unknown>> = [], options: { maxPolls?: number; time?: FakeTime; sleeps?: number[]; pollMs?: number; onReport?: () => void } = {}): Promise<Waited> {
   const time = options.time ?? { now: START };
+  const pollMs = options.pollMs ?? POLL;
   time.now = START;
   const maxPolls = options.maxPolls ?? steps.length + 2;
   let polls = 0;
@@ -80,7 +83,7 @@ async function wait(env: Env, args: string[], steps: Array<() => Promise<unknown
   const clock: WaitClock = {
     now: () => time.now,
     sleep: async (ms) => {
-      assert.ok(ms >= 0 && ms <= POLL, `a sleep of ${ms} ms`);
+      assert.ok(ms >= 0 && ms <= pollMs, `a sleep of ${ms} ms`);
       options.sleeps?.push(ms);
       time.now += ms;
       polls += 1;
@@ -90,7 +93,11 @@ async function wait(env: Env, args: string[], steps: Array<() => Promise<unknown
       await steps[polls - 1]?.();
     },
   };
-  const code = await waitCommand(args, { stateDir: env.state, configDir: env.config, pollMs: POLL, clock, out: (text) => (stdout += text), err: (line) => stderr.push(line) });
+  const err = (text: string): void => {
+    stderr.push(text);
+    options.onReport?.();
+  };
+  const code = await waitCommand(args, { stateDir: env.state, configDir: env.config, pollMs, clock, out: (text) => (stdout += text), err });
   return { code, stdout, stderr, polls, ended: time.now - START };
 }
 
@@ -103,6 +110,8 @@ interface FakeServe {
   onPing: (answer: Answer) => Promise<void> | void;
   answer: Answer;
   answers: Answer[];
+  // The result of each ok.
+  result: unknown;
   accepted: number;
   closed: number;
   close(): Promise<void>;
@@ -112,7 +121,7 @@ async function fakeServe(env: Env): Promise<FakeServe> {
   await mkdir(env.state, { recursive: true });
   const sockets: Socket[] = [];
   const fake: FakeServe = {
-    onPing: () => undefined, answer: 'hang', answers: [], accepted: 0, closed: 0,
+    onPing: () => undefined, answer: 'hang', answers: [], result: { pid: process.pid }, accepted: 0, closed: 0,
     close: async () => {
       for (const socket of sockets) {
         socket.destroy();
@@ -131,7 +140,7 @@ async function fakeServe(env: Env): Promise<FakeServe> {
         if (answer === 'refuse') {
           socket.end(`${JSON.stringify({ ok: false, error: { code: 'refused', message: 'no' } })}\n`);
         } else if (answer === 'ok') {
-          socket.end(`${JSON.stringify({ ok: true, result: { pid: process.pid } })}\n`);
+          socket.end(`${JSON.stringify({ ok: true, result: fake.result })}\n`);
         }
       });
     });
@@ -732,6 +741,119 @@ test('updated waits for no updating marker and an answered ping; the wait goes o
   }
 });
 
+const SOME_NEWS = { news: [{ workspace: 'app', ticket: 'T-1', time: UPDATED, words: 'plan ready' }], lines: ['a line'] };
+const NO_NEWS = { news: [], lines: ['nothing new'] };
+
+test('news asks sf serve for the untold news: it ends at the first look with news and leaves it untold, and stays open once it was told', E2E, async () => {
+  const { env, jobs } = await world('news');
+  await jobs.write(job('N-1', 'aborted'));
+  const served = await serve(env);
+  try {
+    assert.deepEqual(await wait(env, ['news', 'held', 'news']), { code: 0, stdout: `news\t-\tnew\t${at(0)}\n`.repeat(2), stderr: [], polls: 0, ended: 0 });
+    const told = await runCli(env, ['coordinator', 'news']);
+    assert.match(told.stdout, /^\S+ \S+ {2}app\/N-1 {2}aborted: N-1-x\n$/);
+    assert.deepEqual(await wait(env, ['news', '--timeout', '0.005'], [], { maxPolls: 3 }), { code: 3, stdout: `news\t-\topen\t${at(300)}\n`, stderr: [], polls: 3, ended: 300 });
+  } finally {
+    await stop(served);
+  }
+});
+
+test('news news asks once at the start and once more after 15 seconds; it goes on while sf serve is away or refuses', async () => {
+  const { env } = await world('news-interval');
+  const time: FakeTime = { now: START };
+  const asked: unknown[] = [];
+  let answer: unknown = NO_NEWS;
+  const listen = () => listenSocket(env.state, async (request) => {
+    asked.push([time.now - START, request.command, request.args]);
+    if (answer === undefined) {
+      throw new FactoryError('queue_invalid', 'a reader failed');
+    }
+    return answer as object;
+  });
+  const look = (ms: number): unknown => [ms, 'coordinator-news', ['--look']];
+  let socket = await listen();
+  try {
+    // The news of the first seconds waits for the next question.
+    const twice = await wait(env, ['news', 'news'], [async () => void (answer = SOME_NEWS), nothing, nothing], { time, pollMs: 5_000 });
+    assert.deepEqual(twice, { code: 0, stdout: `news\t-\tnew\t${at(15_000)}\n`.repeat(2), stderr: [], polls: 3, ended: 15_000 });
+    assert.deepEqual(asked.splice(0), [look(0), look(15_000)]);
+
+    // Away at the start, a refusal at the second question, news at the third.
+    await socket.close();
+    answer = undefined;
+    const away = await wait(env, ['news'], [nothing, async () => void (socket = await listen()), nothing, async () => void (answer = SOME_NEWS), nothing, nothing], { time, pollMs: 5_000 });
+    assert.deepEqual(away, { code: 0, stdout: `news\t-\tnew\t${at(30_000)}\n`, stderr: [], polls: 6, ended: 30_000 });
+    assert.deepEqual(asked, [look(15_000), look(30_000)]);
+  } finally {
+    await socket.close();
+  }
+});
+
+test('the 15 seconds between two news requests count from the request and not from its poll, whatever the local looks before it take', async () => {
+  const { env } = await world('news-slow-look');
+  const queue = new QueueStore(env.state, 1).path;
+  const time: FakeTime = { now: START };
+  const asked: number[] = [];
+  const socket = await listenSocket(env.state, async () => {
+    asked.push(time.now - START);
+    return asked.length === 1 ? NO_NEWS : SOME_NEWS;
+  });
+  // The look that reports the unreadable queue takes three seconds. The same report comes once.
+  const slow = { time, pollMs: 5_000, onReport: () => void (time.now += 3_000) };
+  try {
+    await writeFile(queue, '{ broken');
+    let sleeps: number[] = [];
+    // At 15 seconds only 12 have passed since the request at 3 seconds.
+    const later = await wait(env, ['held', 'news'], [nothing, nothing, nothing, nothing], { ...slow, sleeps });
+    assert.deepEqual([later.code, later.stdout, later.stderr.length], [0, `news\t-\tnew\t${at(20_000)}\n`, 1]);
+    assert.deepEqual([asked.splice(0), sleeps], [[3_000, 20_000], [2_000, 5_000, 5_000, 5_000]]);
+
+    // The look of the poll at 15 seconds takes three seconds too, so the request is due after it.
+    sleeps = [];
+    const due = await wait(env, ['held', 'news'], [nothing, nothing, async () => {
+      await rm(queue);
+      await mkdir(queue);
+    }], { ...slow, sleeps });
+    assert.deepEqual([due.code, due.stdout, due.stderr.length], [0, `news\t-\tnew\t${at(15_000)}\n`, 2]);
+    assert.deepEqual([asked, sleeps], [[3_000, 18_000], [2_000, 5_000, 5_000]]);
+  } finally {
+    await socket.close();
+  }
+});
+
+test('a news request without an answer is given up after 4 seconds, or at the deadline: a match of the same poll is printed, and the wait goes on', E2E, async () => {
+  const { env } = await world('news-hangs');
+  const fake = await fakeServe(env);
+  const time: FakeTime = { now: START };
+  try {
+    // News is asked first, then the ping.
+    fake.answers = ['hang', 'ok'];
+    let began = performance.now();
+    const beside = await wait(env, ['news', 'updated'], [], { pollMs: 5_000 });
+    assert.deepEqual(beside, { code: 0, stdout: `updated\t-\tup\t${at(0)}\n`, stderr: [], polls: 0, ended: 0 });
+    const took = performance.now() - began;
+    assert.ok(took >= 3_900 && took < 4_900, `given up after ${took} ms`);
+
+    fake.answers = ['hang', 'ok'];
+    fake.result = SOME_NEWS;
+    const on = await wait(env, ['news'], [nothing, nothing, nothing], { pollMs: 5_000 });
+    assert.deepEqual(on, { code: 0, stdout: `news\t-\tnew\t${at(15_000)}\n`, stderr: [], polls: 3, ended: 15_000 });
+
+    // The wait has 300 ms left.
+    fake.answers = ['hang'];
+    began = performance.now();
+    assert.equal((await wait(env, ['news', '--timeout', '0.005'], [], { maxPolls: 3 })).code, 3);
+    assert.ok(performance.now() - began < 2_000);
+    // News that comes after the wait has ended.
+    fake.answers = ['ok'];
+    fake.onPing = () => void (time.now = START + 350);
+    const late = await wait(env, ['news', '--timeout', '0.005'], [], { time, maxPolls: 1 });
+    assert.deepEqual(late, { code: 3, stdout: `news\t-\topen\t${at(350)}\n`, stderr: [], polls: 1, ended: 350 });
+  } finally {
+    await fake.close();
+  }
+});
+
 test('malformed conditions and timeouts, an unregistered workspace and a missing Task file are usage errors (exit 2, no polling)', E2E, async () => {
   assert.deepEqual(parseWait(['stopped', 'any', 'held', 'checked', 'app/T-1.a_b', '--timeout=1.5', 'updated']), {
     conditions: [
@@ -739,13 +861,14 @@ test('malformed conditions and timeouts, an unregistered workspace and a missing
     ],
     timeoutMin: 1.5,
   });
+  assert.deepEqual(parseWait(['news', 'held']).conditions, [{ text: 'news', verb: 'news' }, { text: 'held', verb: 'held' }]);
   assert.equal(parseWait(['held', '--timeout', '.5']).timeoutMin, 0.5);
   assert.equal(parseWait(['held', '--timeout', '2.']).timeoutMin, 2);
   assert.equal(parseWait(['ready', 'app/T-1']).timeoutMin, undefined);
   const bad = [
     [], ['--timeout', '1'], ['nope'], ['stopped'], ['ready', 'any'], ['landed', 'app'], ['idle', 'app/T-1/x'], ['idle', 'App/T-1'], ['idle', 'app/-T'], ['idle', '/T-1'],
     ['completed'], ['completed', 'any'], ['completed', 'app'], ['completed', 'app/T-1/x'],
-    ['held', 'extra'], ['updated', 'app/T-1'], ['checked', 'app/'], ['held', '--timeout'], ['held', '--timeout', '0'], ['held', '--timeout', '-1'], ['held', '--timeout', 'abc'],
+    ['held', 'extra'], ['updated', 'app/T-1'], ['news', 'app/T-1'], ['checked', 'app/'], ['held', '--timeout'], ['held', '--timeout', '0'], ['held', '--timeout', '-1'], ['held', '--timeout', 'abc'],
     ['held', '--timeout', '1e3'], ['held', '--timeout', ''], ['held', '--timeout', '1', '--timeout', '2'], ['held', '--wait'], ['held', '-t', '1'], ['stopped app/T-1'],
   ];
   for (const args of bad) {
@@ -757,7 +880,7 @@ test('malformed conditions and timeouts, an unregistered workspace and a missing
   const help = await runCli(w.env, ['help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /^ {2}sf watch <workspace> <ticket> \[--once\] +Show the session live \(Ctrl\+C stops\)$/m);
-  assert.match(help.stdout, /^ {2}sf wait <condition>\.\.\. \[--timeout <minutes>\] +Wait until any condition holds.*, completed <workspace>\/<ticket> \(/m);
+  assert.match(help.stdout, /^ {2}sf wait <condition>\.\.\. \[--timeout <minutes>\] +Wait until any condition holds.*\(no sf serve needed but for updated and news\).*, completed <workspace>\/<ticket> \(.*, news \(/m);
   for (const args of [['wait'], ['wait', 'stopped', 'app'], ['wait', 'held', '--timeout', '0'], ['wait', 'ready', 'ghost/T-1'], ['wait', 'checked', 'app/T-2'], ['wait', 'ready', 'app/T-1', 'idle', 'ghost/T-1'],
     ['wait', 'completed', 'any'], ['wait', 'completed', 'ghost/T-1']]) {
     const result = await runCli(w.env, args);

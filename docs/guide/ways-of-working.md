@@ -104,7 +104,8 @@ reviewing, each with a fresh context.
 4. It runs the Task check on larger Task files (`sf check-task my-app APP-12`) and fixes what it
    finds.
 5. It queues the tickets (`sf queue add my-app APP-12`, `sf queue limit 3`) and waits for the jobs
-   with a background watcher, not by polling, reading only short summaries (`sf status`, the
+   with a background watcher, not by polling: `sf wait news` ends when there is something to tell, and
+   `sf coordinator news` says what. It reads only short summaries (`sf status`, the
    states, verdicts and counts), never whole logs.
 6. When a job stops, it reads the reason and answers (`sf say`, `sf settle`, `sf accept`), or asks
    you.

@@ -368,7 +368,7 @@ test('while sf update drains or builds, a command not open while updating is ref
       }
     }
     assert.deepEqual(COMMAND_LIST.filter((command) => command.openWhileUpdating === true).map(socketName).sort(),
-      ['check', 'checks', 'coordinator', 'decision-list', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
+      ['check', 'checks', 'coordinator', 'coordinator-news', 'decision-list', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
     // From the CLI: refused with exit 1; the open pause reaches the job (there is none).
     const accept = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accept.code, 1);
@@ -421,6 +421,54 @@ test('sf coordinator: the writes go through sf serve, which tells the open pages
     // A status of several lines, after -- as it starts with "-": its further lines under its first.
     assert.match(await write(['status', '--', '- SF-210 planned\n- SF-211 queued']), /^status: - SF-210 planned {2}\(.+\)\n {8}- SF-211 queued\nquestions:/);
   } finally {
+    stream.close();
+    await stop(served);
+  }
+});
+
+test('sf coordinator news: told once through sf serve, also during an update, with --look and --all but not both, and no page hears of it', E2E, async () => {
+  const both = 'coordinator news takes --look or --all, not both.';
+  assert.throws(() => checkArgs(COMMANDS.coordinatorNews, ['--look', '--all']), (error: unknown) => error instanceof UsageError && error.message === both);
+  for (const flags of [[], ['--look'], ['--all']]) {
+    checkArgs(COMMANDS.coordinatorNews, flags);
+  }
+  const env = await newEnv('commands-news');
+  const repo = await newRepo(env, 'commands-news-repo', false);
+  await putTask(env, repo, 'T-1', 'Read me');
+  const refusal = await runCli(env, ['coordinator', 'news', '--look', '--all']);
+  assert.equal(refusal.code, 2);
+  assert.ok(refusal.stderr.startsWith(`sf: ${both}\n`), refusal.stderr.slice(0, 200));
+  const served = await serve(env);
+  const stream = await openStream(new URL('api/stream', served.dashboard!));
+  try {
+    await stream.next('coordinator');
+    const events = (): number => stream.events.filter((event) => event.event === 'coordinator').length;
+    const news = async (...flags: string[]): Promise<string> => {
+      const result = await runCli(env, ['coordinator', 'news', ...flags]);
+      assert.equal(result.code, 0, result.stderr);
+      return result.stdout;
+    };
+    assert.deepEqual(await callSocket(env.state, { command: 'coordinator-news', args: ['--look', '--all'] }), { ok: false, error: { code: 'bad_request', message: both } });
+    assert.equal(await news(), 'nothing new\n');
+    const at = now();
+    await new CheckStore(env.state).write({
+      workspace: 'app', ticket: 'T-1', sha256: taskSha256(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8')), commit: null, status: 'checked',
+      output: { paraphrase: 'Ready.', findings: [], files: [], verdict: 'ready' }, error: null, model: null, cost_usd: null, started_at: at, ended_at: at,
+    });
+    const told = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d {2}app\/T-1 {2}plan ready\n$/;
+    const before = events();
+    assert.match(await news('--look'), told);
+    await writeMarker(env.state, { phase: 'building', pid: process.pid, pid_start: startTime(process.pid) ?? null, start_commit: 'b'.repeat(40), paused: [], at: now() });
+    assert.match(await news(), told);
+    assert.equal(await news(), 'nothing new\n');
+    assert.match(await news('--all'), told);
+    await rm(markerPath(env.state), { force: true });
+    // The write after them is the one that the pages hear of.
+    assert.equal((await runCli(env, ['coordinator', 'status', 'Planning'])).code, 0);
+    await stream.seen('coordinator', () => events() > before);
+    assert.equal(events(), before + 1);
+  } finally {
+    await rm(markerPath(env.state), { force: true });
     stream.close();
     await stop(served);
   }

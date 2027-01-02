@@ -24,7 +24,7 @@ sf update            # drain, pull, build, restart, resume, smoke
 fast-forward (`install_not_clean`, `install_not_on_main`, `install_diverged`) before it touches any
 job. Then it writes the `updating` marker and drains: while the marker exists `sf serve` refuses
 every command and dashboard action that changes something (`update_in_progress`; Pause, the merge
-request's status and the reads still answer), and the run queue, the automatic Task checks, the plan
+request's status, the reads and `sf coordinator news` still answer), and the run queue, the automatic Task checks, the plan
 revisions and the hand-over after `config_locked` wait. The drain asks jobs in `working`,
 `running_step`, `awaiting_review` and `preparing_mr` to pause. It repeats refused requests while it waits.
 A job it could not pause is named with the state it reached. It

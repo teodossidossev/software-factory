@@ -88,8 +88,10 @@ rule changes, change it here, through a pull request like any other change.
 - **Placeholders.** No company or person names in this repository's Task files, MR texts and
   commits. Use placeholders: `product-frontend` for a repository, `ABC-n` for a ticket, "the user"
   for a person.
-- Wait for jobs with a background watcher; do not poll. Read job results with short summaries
-  (states, verdicts, counts), never whole logs or diffs.
+- Wait with a background watcher; do not poll: `sf wait news held` in the background, without `held`
+  while the queue is held. When it ends, `sf coordinator news` says what is new, each thing once; then
+  start the watcher again. A chat that takes over reads `sf coordinator news --all` first: everything that
+  holds now. Read job results with short summaries (states, verdicts, counts), never whole logs or diffs.
 - **Keep your status current** (the user follows the chat on another device). The Board counts
   you as connected while your status is at most 2 hours old and no newer request for a status has
   waited 2 minutes. While you are connected, stops and recent aborts of an `auto_land` workspace

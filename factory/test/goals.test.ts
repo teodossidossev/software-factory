@@ -9,7 +9,8 @@
 // ticket through its landing, the Task checks' and last reviews' attempts with their sidecars' tokens
 // and USD (a classic copy's USD for a unique match, none for an ambiguous one, a measured zero), the user's actions (Say and Settle from user_action events, a legacy
 // job's decisions and ledger settlements, a legacy job's counts partial and so a job's with an
-// action not recorded or a malformed event-log line, Accepts once, quick fixes), confirmed merges without a landing time,
+// action not recorded or a malformed event-log line, Accepts once, quick fixes, and who sent them),
+// confirmed merges without a landing time,
 // unreadable records and the workspace filter; the last week up to the same local time, also across a
 // change of the clock; the findings of human MR reviews and the linked bugs
 // per week (first-run attribution and ties, workspace isolation, roots once per merge request,
@@ -19,6 +20,7 @@
 // themselves: their helper (its gap file) and the runner's Say, Resume with a message and Settle.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { appendFile, chmod, mkdir, readFile, rename, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -684,6 +686,29 @@ test('saved facts: a new start reads no archived job again and gives the same an
   await again('a FIFO');
 });
 
+test('saved facts: a valid file of version 1, which has no senders, is read no more: the next start reads the log with its acted lines once and saves version 2', async () => {
+  const env = await newEnv('goals-saved-v1');
+  const jobs = new JobStore(env.state);
+  const name = 'F-5.20261105T100000Z';
+  await makeJob(jobs, 'app', name, job('app', 'F-5'), [2]);
+  await event(jobs, 'app', name, on('2026-11-04', '10:00'), { type: 'user_action', action: 'say' });
+  await event(jobs, 'app', name, on('2026-11-04', '10:00'), { type: 'acted', command: 'say', by: 'chat' });
+  await event(jobs, 'app', name, on('2026-11-04', '11:00'), landed(7));
+  const start = startOf(env.state, jobs);
+  const first = await start(1);
+  const saved = join(jobs.dir('app', name), GOALS_FACTS_FILE);
+  const good = await readFile(saved, 'utf8');
+  const { signature, facts } = JSON.parse(good) as { signature: string; facts: Record<string, unknown> };
+  const { acted, ...old } = facts;
+  assert.deepEqual(acted, [{ command: 'say', by: 'chat', ts: on('2026-11-04', '10:00') }]);
+  await writeFile(saved, `${JSON.stringify({ version: 1, signature, sha256: createHash('sha256').update(JSON.stringify(old)).digest('hex'), facts: old })}\n`);
+
+  const again = await start(1);
+  assert.deepEqual([ticketOf(again, 'app/F-5').actions_user, ticketOf(again, 'app/F-5').actions_chat], [0, 1]);
+  assert.deepEqual([again, await readFile(saved, 'utf8'), (JSON.parse(good) as { version: number }).version], [first, good, 2]);
+  assert.deepEqual(await start(0), first);
+});
+
 test('saved facts: a new start reads an archived job again after a change of any file its facts come from, once; at every start while one of them is a link; and not after Stats saved its sums in the folder', async () => {
   const env = await newEnv('goals-saved-changes');
   const jobs = new JobStore(env.state);
@@ -1127,6 +1152,60 @@ test('actions: Says and Settles from user_action events, a legacy job\'s decisio
   // decision row once more, C-7's nine malformed lines nine times).
   assert.deepEqual(payload.coverage.undated, [{ workspace: 'app', ticket: 'C-3' }]);
   assert.equal(payload.notes.unreadable, 11);
+});
+
+test('senders: of a run\'s messages, settled findings and Accepts as many are the user\'s and the coordinator\'s as its log has acted lines of them up to the landing, the user\'s first and never more than there are; the runs summed in a ticket, the tickets in both weeks, and no sum of the actions changed', async () => {
+  const env = await newEnv('goals-senders');
+  const jobs = new JobStore(env.state);
+  const say = { type: 'user_action', action: 'say' };
+  const settle = { type: 'user_action', action: 'settle', id: 'R1', decision: 'accept' };
+  const accept = { type: 'gate_overridden', code: 'gate_rounds', unapplied: 1 };
+  const skip = { type: 'simplify_chosen', choice: 'skip', suggestions: 1 };
+  const quick = { type: 'quick_fix', action: 'asked', from: 'handed_over' };
+  const acted = (command: string, by: string): Record<string, unknown> => ({ type: 'acted', command, by });
+  // A run whose records come a minute apart; it ends on Tuesday at noon, with its landing when it has one.
+  const run = async (name: string, records: Array<Record<string, unknown>>, lands = true): Promise<void> => {
+    await makeJob(jobs, 'app', name, job('app', name.split('.')[0]!, { user_actions: true, created_at: on('2026-11-09', '09:00') }), [1]);
+    for (const [index, record] of records.entries()) {
+      await event(jobs, 'app', name, on('2026-11-09', `10:${String(index).padStart(2, '0')}`), record);
+    }
+    if (lands) {
+      await event(jobs, 'app', name, on('2026-11-10', '12:00'), onTarget);
+    }
+  };
+  await run('S-1', [say, acted('say', 'user'), say, acted('say', 'chat'), say]);
+  // None of these counts: another command, a sender that nobody is, a record without a sender or a
+  // command, one without a time, and one after the landing.
+  await run('S-2', [say, say, acted('approve', 'user'), acted('say', 'somebody'), { type: 'acted', command: 'say' }, { type: 'acted', by: 'user' }]);
+  await appendFile(jobs.eventsPath('app', 'S-2'), `${JSON.stringify({ iteration: 1, ...acted('say', 'user') })}\n`);
+  await event(jobs, 'app', 'S-2', on('2026-11-10', '12:01'), acted('say', 'user'));
+  await run('S-3', [say, acted('say', 'user'), acted('settle', 'user'), acted('accept', 'user')]);
+  await run('S-4', [say, say, acted('say', 'chat'), acted('settle', 'chat'), acted('accept', 'chat'), acted('say', 'user')]);
+  await run('S-5', [say, skip, acted('say', 'chat'), acted('say', 'chat')]);
+  // Two runs: what is over in the archived one fills no place of the other.
+  await run('S-6.20261109T090000Z', [settle, acted('settle', 'user'), acted('settle', 'user')], false);
+  await run('S-6', [accept, { ...accept, unapplied: 2 }, acted('accept', 'chat')]);
+  await run('S-7', [quick, acted('say', 'chat')]);
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const row = (ticket: string): unknown[] => {
+    const { actions, actions_user: user, actions_chat: chat } = ticketOf(payload, `app/${ticket}`);
+    return [[actions.say, actions.settle, actions.accept, actions.quick_fix], user, chat];
+  };
+  assert.deepEqual(['S-1', 'S-2', 'S-3', 'S-4', 'S-5', 'S-6', 'S-7'].map((ticket) => [ticket, ...row(ticket)]), [
+    ['S-1', [3, 0, 0, 0], 1, 1], ['S-2', [2, 0, 0, 0], 0, 0], ['S-3', [1, 0, 0, 0], 1, 0], ['S-4', [2, 0, 0, 0], 1, 1], ['S-5', [1, 0, 1, 0], 0, 1],
+    ['S-6', [0, 1, 2, 0], 1, 1], ['S-7', [0, 0, 0, 1], 0, 0],
+  ]);
+  const [week, current] = [payload.weeks[0]!, payload.overview.weeks[0]!];
+  const numbers = { actions: { say: 9, settle: 1, accept: 3, quick_fix: 1 }, actions_user: 4, actions_chat: 4 };
+  for (const one of [week, current]) {
+    assert.deepEqual({ actions: one.actions, actions_user: one.actions_user, actions_chat: one.actions_chat }, numbers);
+  }
+  assert.equal(current.actions_per_task, 14 / 7);
+  const empty = payload.overview.weeks[1]!;
+  assert.deepEqual([empty.actions_user, empty.actions_chat, empty.actions_per_task], [0, 0, null]);
+  // An acted line without a usable sender or command is no damage; the one without a time is.
+  assert.deepEqual([payload.notes.unreadable, ticketOf(payload, 'app/S-1').actions_partial], [1, false]);
 });
 
 test('acceptsOf and userActionsOf: an Accept in the log and its file once; a Say matched by its state change, a Settle by its entry and time', () => {

@@ -1667,6 +1667,14 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     [{ completed: 2, median_start_to_ready_h: 3.5, median_start_to_landed_h: 9 }, { completed: 1, median_start_to_ready_h: 9, median_start_to_landed_h: 26 }, 5 / 3],
     [none, none, null],
   ]);
+  // A week has messages of the user and of the coordinator, and each week's numbers are its tickets'.
+  const weekly = goals as unknown as GoalsPayload;
+  assert.equal(weekly.weeks.some((week) => week.actions_user > 0 && week.actions_chat > 0), true);
+  for (const week of weekly.weeks) {
+    const sums = (['actions_user', 'actions_chat'] as const).map((sender) => week.tickets.reduce((sum, ticket) => sum + ticket[sender], 0));
+    const shown = weekly.overview.weeks.find((one) => one.week === week.week)!;
+    assert.deepEqual([[week.actions_user, week.actions_chat], [shown.actions_user, shown.actions_chat]], [sums, sums], week.week);
+  }
   // The last week up to the same time has one of its two tickets, the factory's.
   assert.deepEqual(goals.overview.last_week_by_now, { completed: 1, actions_per_task: 1, cost_per_point: 1.45, factory_median_start_to_landed_h: 9 });
   assert.deepEqual((jsonOf('/api/goals', 'workspace=fixture') as GoalsPayload).overview.last_week_by_now, { completed: 0, actions_per_task: null, cost_per_point: null, factory_median_start_to_landed_h: null });

@@ -1324,9 +1324,10 @@ pre.raw.doc .heading { font-weight: 700; }
 .wfs-file { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; overflow-wrap: anywhere; }
 .wfs-rename .wfs { width: 100%; }
 /* The weekly delivery on Stats: four tiles, three charts (software-factory beneath the other workspaces,
-   the user's actions in --a-you, and over the whole width the hours, with a plot for each group, dashed
-   readiness and solid landing lines with ringed markers), the lists and tables of the disclosure, and a
-   week's tickets in a side panel that scrolls inside. */
+   the actions by who sent them: the coordinator's beneath the user's, those without a recorded sender on
+   top; and over the whole width the hours, with a plot for each group, dashed readiness and solid landing
+   lines with ringed markers), the lists and tables of the disclosure, and a week's tickets in a side panel
+   that scrolls inside. */
 #stats .gl-unknown .st-tile-value { font-size: 18px; line-height: 36px; font-weight: 600; color: var(--muted); }
 .st-chart.gl-chart { padding: 12px 14px; gap: 4px; }
 .gl-chart h4, .gl-list h4 { margin: 0; font-size: 15px; font-weight: 600; }
@@ -1352,7 +1353,10 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-week:hover .gl-hit { fill: var(--panel-2); }
 .gl-svg path.gl-factory { fill: var(--g-factory); }
 .gl-svg path.gl-product { fill: var(--g-product); }
-.gl-svg path.gl-actions { fill: var(--a-you); }
+/* Purple beside the user's green: amber beside it looks the same with red-green blindness. */
+.gl-svg path.gl-by-chat { fill: var(--ws-purple); }
+.gl-svg path.gl-by-user { fill: var(--a-you); }
+.gl-svg path.gl-by-unrecorded { fill: var(--a-factory); }
 .gl-svg path.gl-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .gl-svg path.gl-line.gl-factory { stroke: var(--g-factory); }
 .gl-svg path.gl-line.gl-product { stroke: var(--g-product); }
@@ -1366,6 +1370,9 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 .gl-swatch.gl-factory { background: var(--g-factory); }
 .gl-swatch.gl-product { background: var(--g-product); }
+.gl-swatch.gl-by-chat { background: var(--ws-purple); }
+.gl-swatch.gl-by-user { background: var(--a-you); }
+.gl-swatch.gl-by-unrecorded { background: var(--a-factory); }
 .gl-swatch-line { width: 18px; height: 0; border-top: 2px solid; display: inline-block; }
 .gl-swatch-line.gl-dashed { border-top-style: dashed; }
 .gl-swatch-line.gl-factory { border-color: var(--g-factory); }

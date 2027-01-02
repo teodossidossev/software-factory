@@ -12,6 +12,14 @@ const glRatio = (value: number): string => value.toFixed(2);
 const glTime = (ts: string | null): string => (ts === null ? 'unknown' : localTime(ts).slice(0, 16));
 const glTotal = (week: GoalsOverviewWeek): number => week.factory.completed + week.product.completed;
 const glActionCount = (actions: GoalsActions): number => actions.say + actions.settle + actions.accept + actions.quick_fix;
+// A week's or a ticket's actions with how many of them the log gives to whom.
+type GlSent = Pick<GoalsTicket, 'actions' | 'actions_user' | 'actions_chat'>;
+const glUnrecorded = (row: GlSent): number => glActionCount(row.actions) - row.actions_user - row.actions_chat;
+// Nobody can ask for a quick fix, so the page names them only where there were some.
+const glQuick = (actions: GoalsActions, before: string): string => (actions.quick_fix > 0 ? `${before}${counted(actions.quick_fix, 'quick fix', 'quick fixes')}` : '');
+const glUnrecordedText = (row: GlSent, before: string): string => (glUnrecorded(row) > 0 ? `${before}${glUnrecorded(row)} not recorded` : '');
+const glSendersText = (row: GlSent): string => `${row.actions_user} yours, ${row.actions_chat} the coordinator's${glUnrecordedText(row, ', ')}`;
+const glKinds = (actions: GoalsActions): string => `${actions.say} messages, ${actions.settle} settled, ${actions.accept} accepts${glQuick(actions, ', ')}`;
 
 // Null coverage means no tickets landed. Zero means none of them have both points and a value.
 function glSeries(series: GoalsSeries | GoalsIntervalSeries, format: (value: number) => string): HTMLElement {
@@ -46,7 +54,8 @@ function glMeasure(measure: GoalsMeasure, format: (value: number) => string): st
   return measure.unknown > 0 ? `${format(measure.value)} (partial, ${measure.unknown} unknown)` : format(measure.value);
 }
 
-const glActions = (actions: GoalsActions): string => `${actions.say} / ${actions.settle} / ${actions.accept} / ${actions.quick_fix}`;
+const glActions = (actions: GoalsActions): string => `${actions.say} / ${actions.settle} / ${actions.accept}${glQuick(actions, ' · ')}`;
+const glSendersCell = (row: GlSent): string => `${row.actions_user} / ${row.actions_chat}${glUnrecordedText(row, ' · ')}`;
 const glFindings = (known: number, unknown: number): string => (unknown > 0 ? `${known} (partial, ${unknown} unknown)` : String(known));
 const glAnswers = (source: GoalsResponseSource): string =>
   `${source.answered} · ${source.duration.value === null ? 'time unavailable' : glMeasure(source.duration, stDuration)}`;
@@ -126,10 +135,11 @@ function glSlot(svg: SVGElement, x: number, slot: number, tip: string): SVGEleme
   return group;
 }
 
-function glChart(id: string, title: string, lede: Node | null, drawing: Node): HTMLElement {
+// above stands between the title and the drawing.
+function glChart(id: string, title: string, above: readonly Node[], drawing: Node): HTMLElement {
   const box = el('div', 'st-chart gl-chart');
   box.dataset.chart = id;
-  box.append(el('h4', '', title), ...(lede === null ? [] : [lede]), drawing);
+  box.append(el('h4', '', title), ...above, drawing);
   return box;
 }
 
@@ -167,34 +177,54 @@ function glLandedChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
   if (last !== undefined) {
     svg.append(svgEl('text', { x: x(weeks.length - 1).toFixed(1), y: (y(glTotal(last)) - 6).toFixed(1), 'text-anchor': 'middle', class: 'gl-value' }, String(glTotal(last))));
   }
-  return glChart('landed', title, glLegend([['gl-swatch gl-factory', GL_GROUPS.factory.name], ['gl-swatch gl-product', GL_GROUPS.product.name]]), svg);
+  return glChart('landed', title, [glLegend([['gl-swatch gl-factory', GL_GROUPS.factory.name], ['gl-swatch gl-product', GL_GROUPS.product.name]])], svg);
 }
 
+// The parts of a week's bar, from the bottom up. The legend always has all three, so that a colour
+// means the same in every period.
+const GL_SENDER_PARTS: ReadonlyArray<{ name: string; className: string; count: (row: GlSent) => number }> = [
+  { name: 'The coordinator\'s', className: 'gl-by-chat', count: (row) => row.actions_chat },
+  { name: 'Yours', className: 'gl-by-user', count: (row) => row.actions_user },
+  { name: 'Not recorded', className: 'gl-by-unrecorded', count: glUnrecorded },
+];
+
 function glActionsChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
-  const title = 'Your actions per landed ticket';
+  const title = GL_TILES.actions;
   const { svg, x, slot, y } = glFrame(title, weeks.map((week) => week.week), Math.max(0, ...weeks.map((week) => week.actions_per_task ?? 0)));
   const width = Math.min(40, slot * 0.6);
   let latest = -1;
   weeks.forEach((week, index) => {
     const value = week.actions_per_task;
-    const { say, settle, accept, quick_fix: quick } = week.actions;
+    const total = glActionCount(week.actions);
     const tip = value === null ? `Week of ${glDay(week.week)}: no ticket landed`
-      : `Week of ${glDay(week.week)}: ${glRatio(value)} per landed ticket · ${glActionCount(week.actions)} actions: ${say} messages, ${settle} settled, ${accept} accepts, ${quick} quick fixes${week.actions_partial > 0 ? ` · ${counted(week.actions_partial, 'ticket')} with partial counts` : ''}`;
+      : `Week of ${glDay(week.week)}: ${glRatio(value)} per landed ticket · ${total} actions: ${glSendersText(week)} · ${glKinds(week.actions)}${week.actions_partial > 0 ? ` · ${counted(week.actions_partial, 'ticket')} with partial counts` : ''}`;
     const group = glSlot(svg, x(index), slot, tip);
-    if (value !== null) {
-      latest = index;
-      if (value > 0) {
-        group.append(glBar(x(index) - width / 2, width, y(value), GL_Y1, true, 'gl-actions'));
-      }
+    if (value === null) {
+      return;
     }
+    latest = index;
+    // Each part ends at its share of the week's value, with a gap of 2 to the one above. A smaller part
+    // still shows, 1 high: those below leave it room, so that the bar ends at the week's value. In a low
+    // bar both shrink with its height: together they take less than half of it, the shares the rest.
+    const parts = GL_SENDER_PARTS.filter((part) => part.count(week) > 0);
+    const least = Math.min(1, (GL_Y1 - y(value)) / (6 * parts.length));
+    let sum = 0;
+    let bottom = GL_Y1;
+    parts.forEach((part, place) => {
+      sum += part.count(week);
+      const above = parts.length - 1 - place;
+      const top = Math.min(bottom - least, Math.max(y((value * sum) / total), y(value) + 3 * least * above));
+      group.append(glBar(x(index) - width / 2, width, top, bottom, above === 0, part.className));
+      bottom = top - 2 * least;
+    });
   });
   if (latest >= 0) {
     const value = weeks[latest]!.actions_per_task!;
     svg.append(svgEl('text', { x: x(latest).toFixed(1), y: (y(value) - 6).toFixed(1), 'text-anchor': 'middle', class: 'gl-value' }, glRatio(value)));
   }
   const partial = weeks.reduce((total, week) => total + week.actions_partial, 0);
-  const lede = el('p', 'muted fs12 gl-lede', `Messages, settled findings, accepts and quick fixes, yours or the coordinator's.${partial > 0 ? ` ${counted(partial, 'ticket')} of these weeks ${partial === 1 ? 'has' : 'have'} partial counts: actions before they were recorded one by one.` : ''}`);
-  return glChart('actions', title, lede, svg);
+  const lede = el('p', 'muted fs12 gl-lede', `Messages, settled findings and accepts.${partial > 0 ? ` ${counted(partial, 'ticket')} of these weeks ${partial === 1 ? 'has' : 'have'} partial counts: actions before they were recorded one by one.` : ''}`);
+  return glChart('actions', title, [lede, glLegend(GL_SENDER_PARTS.map((part) => [`gl-swatch ${part.className}`, part.name]))], svg);
 }
 
 function glTimePlot(group: 'factory' | 'product', weeks: readonly GoalsOverviewWeek[]): HTMLElement {
@@ -256,7 +286,7 @@ function glTimePlot(group: 'factory' | 'product', weeks: readonly GoalsOverviewW
 function glTimeChart(weeks: readonly GoalsOverviewWeek[]): HTMLElement {
   const plots = el('div', 'gl-plots');
   plots.append(glTimePlot('factory', weeks), glTimePlot('product', weeks));
-  const chart = glChart('time', 'Median hours from Start', null, plots);
+  const chart = glChart('time', 'Median hours from Start', [], plots);
   chart.classList.add('gl-time');
   return chart;
 }
@@ -293,8 +323,9 @@ function glTile(label: string, value: string | null, line: string, missing = GL_
   return tile;
 }
 
-// The names of the four weekly tiles, which the details below give their figures under.
-const GL_TILES = { landed: 'Landed tickets', actions: 'Your actions per landed ticket', cost: 'Cost per point', time: 'From Start to landing' } as const;
+// The names of the four weekly tiles, which the details below give their figures under. The chart of
+// the actions has the same name as their tile.
+const GL_TILES = { landed: 'Landed tickets', actions: 'Actions per landed ticket', cost: 'Cost per point', time: 'From Start to landing' } as const;
 
 // The four weekly tiles compare this week so far with the last week up to the same day and time,
 // whatever the period.
@@ -329,13 +360,12 @@ function glThisWeek(data: GoalsPayload): HTMLElement[] {
   }
   const total = glTotal(current);
   const none = (supplies: string): string => `No ticket has landed this week so far: the first one${supplies} supplies this.`;
-  const { say, settle, accept, quick_fix: quick } = current.actions;
   const pointed = data.weeks.find((week) => week.week === current.week)?.pointed ?? 0;
   const { completed, median_start_to_landed_h: hours, median_start_to_ready_h: ready } = current.factory;
   return [
     glItem(GL_TILES.landed, `${glSplit(current)}.`),
     glItem(GL_TILES.actions, current.actions_per_task === null ? none('')
-      : `${glActionCount(current.actions)} in all: ${say} messages, ${settle} settled, ${accept} accepts, ${quick} quick fixes${current.actions_partial > 0 ? `; ${current.actions_partial} of ${counted(total, 'ticket')} with partial counts` : ''}.`),
+      : `${glActionCount(current.actions)} in all: ${glSendersText(current)}; ${glKinds(current.actions)}${current.actions_partial > 0 ? `; ${current.actions_partial} of ${counted(total, 'ticket')} with partial counts` : ''}.`),
     ...(current.claude_usd.per_point !== null ? [] : [glItem(GL_TILES.cost, total === 0 ? none(' with points and a recorded cost')
       : pointed === 0 ? 'No ticket that landed this week so far has points: points in its plan at Start supply this.'
         : 'No ticket with points that landed this week so far has a recorded cost: the usage of its runs supplies this.')]),
@@ -476,7 +506,7 @@ function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLE
     section.append(el('p', 'fs13 gl-empty', glNoneLanded(data, shown)));
   }
   section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a ticket counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the tickets that have both. Elapsed time runs from the first recorded plan write before the first Start (writes outside the factory included); without one, from the start of the first stored plan check, counted as estimated. Claude USD is the SDK\'s API-equivalent cost; Codex usage is in tokens. Answers: the Implementer\'s questions timed from its stop to your message that answered it, the coordinator\'s questions about the ticket from the ask to its answer (general questions left out); the mean counts tickets without points too. Plan approvals: one per approved revision of the plan.'));
-  const head = ['Week', 'Tickets', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', 'Findings of human MR reviews', 'Recorded linked bugs'];
+  const head = ['Week', 'Tickets', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept', 'Yours / Coordinator\'s', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', 'Findings of human MR reviews', 'Recorded linked bugs'];
   section.append(stTable('weeks', head, shown.map(({ week: monday }) => {
     const week = data.weeks.find((row) => row.week === monday);
     if (week === undefined || week.completed === 0) {
@@ -495,7 +525,7 @@ function glWeeks(data: GoalsPayload, shown: readonly GoalsOverviewWeek[]): HTMLE
     return [
       week.week, tasks, `${week.points} (${week.pointed} of ${week.completed} pointed)`, glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration),
       glCostCell(data, week), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
-      actions, glFindings(week.findings_at_accept, week.findings_unknown),
+      actions, glSendersCell(week), glFindings(week.findings_at_accept, week.findings_unknown),
       glWeekAnswers(week.question_responses.implementer), glWeekAnswers(week.question_responses.coordinator), String(week.plan_approval_count),
       glHumanFindings(week), glLinkedBugs(week),
     ];
@@ -512,7 +542,7 @@ function glTicketFields(ticket: GoalsTicket): Array<[string, string]> {
     ['Exact host merge time', ticket.merged_at ?? 'Unknown'],
     ['Write → ready', ticket.to_ready_s === null ? 'unknown' : stDuration(ticket.to_ready_s)], ['Write → landing', ticket.to_merge_s === null ? 'unknown' : stDuration(ticket.to_merge_s)],
     ['Claude USD', glMeasure(ticket.claude_usd, stMoney)], ['Claude tokens', glMeasure(ticket.claude_tokens, stTokens)], ['Codex tokens', glMeasure(ticket.codex_tokens, stTokens)],
-    ['Say / Settle / Accept / Quick fix', `${glActions(ticket.actions)}${ticket.actions_partial ? ' (partial)' : ''}`], ['Findings at Accept', glFindings(ticket.findings_at_accept, ticket.findings_unknown)],
+    ['Say / Settle / Accept', `${glActions(ticket.actions)}${ticket.actions_partial ? ' (partial)' : ''}`], ['Yours / Coordinator\'s', glSendersCell(ticket)], ['Findings at Accept', glFindings(ticket.findings_at_accept, ticket.findings_unknown)],
     ['Implementer answers', glAnswers(ticket.question_responses.implementer)], ['Coordinator answers', glAnswers(ticket.question_responses.coordinator)], ['Plan approvals', glApprovals(ticket)],
   ];
 }

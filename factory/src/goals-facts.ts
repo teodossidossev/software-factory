@@ -11,7 +11,7 @@ import type { JobFacts } from './goals-records.js';
 export const GOALS_FACTS_FILE = 'goals-facts.json';
 // Raise this when JobFacts changes, or what goals-records.ts or a reader that it calls takes from a
 // job's files. Otherwise archived jobs keep the facts of the old reading.
-export const GOALS_FACTS_VERSION = 1;
+export const GOALS_FACTS_VERSION = 2;
 
 interface SavedFacts {
   version: number;

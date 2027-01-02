@@ -8,6 +8,7 @@ import { type AnsweredQuestion, coordinatorFile, stateOf } from './coordinator.j
 import { readOwnFile } from './decision-settings.js';
 import { type BugLinksFile, readBugLinks } from './bug-links.js';
 import { readSavedFacts, saveFacts } from './goals-facts.js';
+import type { RequestSender } from './job-events.js';
 import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
 import { type Landing, type LandingMr, readLanding } from './landings.js';
 import { type LedgerEntry, SIMPLIFIER } from './ledger.js';
@@ -78,6 +79,8 @@ export interface JobFacts {
   linked_says: Array<{ ts: string; stop: { ts: string; iteration: number } }>;
   settles: Array<{ id: string; ts: string }>;
   quick_fixes: string[];
+  // Who sent which command, of every command whose sender the log has.
+  acted: Array<{ command: string; by: RequestSender; ts: string }>;
   // Both sources may record the same Accept.
   accept_events: AcceptMark[];
   accept_files: AcceptMark[];
@@ -94,7 +97,7 @@ export type ReadableDir = JobDir & { job: Job };
 
 // Keep ts, iteration and prompt first in the log JSON so the reader counts the prompt.
 const PROMPT_LINE = /^\{"ts":"[^"]*","iteration":\d+,"prompt":/;
-const EVENT_MARKS = ['"type":"result"','"state":{', '"type":"merge_request"', '"type":"merged_on_target"', '"type":"user_action"', '"type":"gate_overridden"', '"type":"quick_fix"', '"type":"tests"', '"type":"e2e"', '"type":"simplify_chosen"', '"type":"technical_retry"'];
+const EVENT_MARKS = ['"type":"result"','"state":{', '"type":"merge_request"', '"type":"merged_on_target"', '"type":"user_action"', '"type":"gate_overridden"', '"type":"quick_fix"', '"type":"acted"', '"type":"tests"', '"type":"e2e"', '"type":"simplify_chosen"', '"type":"technical_retry"'];
 const READY_STATES: readonly string[] = ['ready_for_human_review', 'handed_over'];
 // Keep this in sync with acceptNote in accepted-findings.ts.
 const ACCEPT_NOTE = /^Accepted over \S+ in iteration \d+\.$/;
@@ -209,14 +212,14 @@ function resultTokens(message: unknown): number | undefined {
   return count(usage.input_tokens) + count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.output_tokens);
 }
 
-type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'question_stops' | 'linked_says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'> & {
+type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'question_stops' | 'linked_says' | 'settles' | 'quick_fixes' | 'acted' | 'accept_events' | 'malformed'> & {
   // Attribute the next state change to a retry while its latest outcome is 'started'.
   own_changes: string[];
   retrying: boolean;
   // The prompt's attempt until the Implementer reports a result.
   open_attempt?: string | undefined;
 };
-const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0, own_changes: [], retrying: false });
+const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], acted: [], accept_events: [], malformed: 0, own_changes: [], retrying: false });
 
 function stopOf(value: unknown): { ts: string; iteration: number } | undefined {
   const ts = isObject(value) ? timeOf(value.ts) : null;
@@ -312,6 +315,8 @@ function addLine(facts: EventFacts, line: string): void {
     facts.malformed += 1;
   } else if (record.type === 'quick_fix' && record.action === 'asked') {
     facts.quick_fixes.push(ts);
+  } else if (record.type === 'acted' && typeof record.command === 'string' && (record.by === 'user' || record.by === 'chat')) {
+    facts.acted.push({ command: record.command, by: record.by, ts });
   } else if (record.type === 'gate_overridden') {
     const findings = Number.isSafeInteger(record.unapplied) && count(record.unapplied) === record.unapplied ? count(record.unapplied) : null;
     facts.malformed += findings === null ? 1 : 0;

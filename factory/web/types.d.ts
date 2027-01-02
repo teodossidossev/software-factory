@@ -1431,6 +1431,8 @@ interface GoalsTicket {
   claude_tokens: GoalsMeasure;
   codex_tokens: GoalsMeasure;
   actions: GoalsActions;
+  actions_user: number;
+  actions_chat: number;
   actions_partial: boolean;
   findings_at_accept: number;
   findings_unknown: number;
@@ -1491,6 +1493,8 @@ interface GoalsWeek {
   claude_tokens: GoalsSeries;
   codex_tokens: GoalsSeries;
   actions: GoalsActions;
+  actions_user: number;
+  actions_chat: number;
   actions_partial: number;
   findings_at_accept: number;
   findings_unknown: number;
@@ -1532,6 +1536,8 @@ interface GoalsOverviewWeek {
   factory: GoalsGroupWeek;
   product: GoalsGroupWeek;
   actions: GoalsActions;
+  actions_user: number;
+  actions_chat: number;
   actions_partial: number;
   actions_per_task: number | null;
   claude_usd: GoalsSeries;

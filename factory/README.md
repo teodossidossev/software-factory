@@ -7387,15 +7387,16 @@ The page stands in this order:
 - **Five tiles**, a number with one line each. **Cost at API prices** is what the chosen period cost in
   the chosen workspace: the sum of Claude's runs, "At least" where a run left no cost, and the share
   of Implement in it, a dash when the sum is not whole or is zero. It comes with the tickets. The other four
-  compare this week so far with the last week up to the same weekday and time: landed tickets, your
+  compare this week so far with the last week up to the same weekday and time: landed tickets,
   actions per landed ticket, dollars per story point, and the factory's median from Start to landing.
   A dash stands for a measure that nothing supplies; what supplies one of this week stands in the
   weekly delivery in the tables.
 - **Warnings**, with the number of the open ones. Those about an archived job do not count and stand in
   a closed line, beside "How warnings are found". Without an open warning there is no card, and the
   two lines stand beside the closed tables.
-- Three charts, oldest week first: landed tickets by group, your actions per landed ticket, and the
-  median hours from Start to ready and to landed.
+- Three charts, oldest week first: landed tickets by group, actions per landed ticket by who sent them
+  (from the bottom up the coordinator's, yours, not recorded), and the median hours from Start to ready and
+  to landed.
 - The closed **All the numbers as tables**: Jobs in the period, Reviews and checks, the runs that
   completed without a change, Weekly delivery, the measures, Coverage, Budget calibration (its own 90
   days, for one workspace) and, closed in it, **What the cost went on**: Implement, the plan checks, the
@@ -7411,6 +7412,14 @@ The comparison is `overview.last_week_by_now` of `GET api/goals`: `completed`, `
 through the weekday and the local time of `generated_at`, that moment included. A local time that the
 clock shows twice is its first occurrence, and one that the clock skips moves on by the length of the
 gap. A measure without anything to count is null. `overview.weeks` has the whole last week.
+
+An action is a message, a settled finding or an accept. In a ticket, in a week and in a week of
+`overview`, `actions` counts them by kind; `actions_user` says how many of them are yours and
+`actions_chat` how many the coordinator's. Both come from the `acted` lines of the jobs' logs (`SF_ACTOR`,
+section Environment) whose command is `say`, `settle` or `accept`, up to the landing. In a run they never
+exceed those three together: what is over is taken from the coordinator's. The page calls the rest "not
+recorded": what has no such line, a skipped simplification, which counts as an accept, and the quick fixes
+of an earlier release, which still count in the sum and are named only where there were some.
 
 `api/stats` also takes `days=7|30|90`, a period of that many local days ending today. A day is the
 local day of each record's own time, not of its job's start. The page shows the Warnings, the Jobs

@@ -21,29 +21,30 @@ const measure = (value: number): GoalsMeasure => ({ value, known: 1, unknown: 0 
 const series = (sum: number, points: number, tasks: number): GoalsSeries => ({ sum, points, tasks, per_point: points === 0 ? null : sum / points, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
 const interval = (sum: number, points: number, tasks: number): GoalsIntervalSeries => ({ ...series(sum, points, tasks), estimated: 0 });
 
-// A Task that started at 09:00 of its day, was ready hours later and landed after landed hours.
-function goalsTicket(ticket: string, workspace: string, points: number, day: string, usd: number, hours: number, landed: number, say = 1): GoalsTicket {
+// A Task that started at 09:00 of its day, was ready hours later and landed after landed hours. Of its
+// messages, yours are the user's and the others the coordinator's.
+function goalsTicket(ticket: string, workspace: string, points: number, day: string, usd: number, hours: number, landed: number, say = 1, yours = 0): GoalsTicket {
   const after = (count: number): string => new Date(Date.parse(at('09:00', day)) + count * 3_600_000).toISOString();
   return {
     workspace, ticket, points, runs: 1, first_write: at('08:00', day), first_write_estimated: false, first_start: at('09:00', day), first_ready: after(hours),
     landed_at: after(landed), landing: 'merge_request', merged_at: after(landed), to_merge_s: (landed + 1) * 3600, to_ready_s: (hours + 1) * 3600,
-    claude_usd: measure(usd), claude_tokens: measure(usd * 100_000), codex_tokens: measure(40_000), actions: { say, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: false, findings_at_accept: 0, findings_unknown: 0,
+    claude_usd: measure(usd), claude_tokens: measure(usd * 100_000), codex_tokens: measure(40_000), actions: { say, settle: 0, accept: 0, quick_fix: 0 }, actions_user: yours, actions_chat: say - yours, actions_partial: false, findings_at_accept: 0, findings_unknown: 0,
     question_responses: { implementer: { answered: 0, duration: measure(0) }, coordinator: { answered: 0, duration: measure(0) } }, plan_approval_count: 1, plan_approval_times: [at('08:30', day)],
   };
 }
 
 // The landed Tasks of the twelve weeks. Two weeks have none.
 const LANDED: readonly GoalsTicket[] = [
-  goalsTicket('SF-3', WS, 3, '2026-12-09', 4.5, 3, 9), goalsTicket('SF-92', FACTORY_WORKSPACE, 2, '2026-12-08', 1.9, 2, 5),
+  goalsTicket('SF-3', WS, 3, '2026-12-09', 4.5, 3, 9), goalsTicket('SF-92', FACTORY_WORKSPACE, 2, '2026-12-08', 1.9, 2, 5, 1, 1),
   goalsTicket('SF-90', FACTORY_WORKSPACE, 5, '2026-12-02', 7.25, 5, 9), goalsTicket('SF-91', WS, 2, '2026-12-03', 2.1, 2, 9),
-  goalsTicket('SF-86', FACTORY_WORKSPACE, 3, '2026-11-24', 4.2, 4, 11), goalsTicket('SF-87', FACTORY_WORKSPACE, 2, '2026-11-26', 2.6, 3, 7), goalsTicket('SF-82', WS, 5, '2026-11-25', 6.8, 9, 26, 3),
-  goalsTicket('SF-80', FACTORY_WORKSPACE, 8, '2026-11-10', 13.4, 10, 20, 2), goalsTicket('SF-79', WS, 3, '2026-11-11', 3.9, 6, 30, 2),
-  goalsTicket('SF-76', FACTORY_WORKSPACE, 2, '2026-11-03', 3.1, 5, 12, 2), goalsTicket('SF-77', FACTORY_WORKSPACE, 3, '2026-11-05', 4.8, 7, 16, 2),
+  goalsTicket('SF-86', FACTORY_WORKSPACE, 3, '2026-11-24', 4.2, 4, 11), goalsTicket('SF-87', FACTORY_WORKSPACE, 2, '2026-11-26', 2.6, 3, 7), goalsTicket('SF-82', WS, 5, '2026-11-25', 6.8, 9, 26, 3, 1),
+  goalsTicket('SF-80', FACTORY_WORKSPACE, 8, '2026-11-10', 13.4, 10, 20, 2, 1), goalsTicket('SF-79', WS, 3, '2026-11-11', 3.9, 6, 30, 2),
+  goalsTicket('SF-76', FACTORY_WORKSPACE, 2, '2026-11-03', 3.1, 5, 12, 2), goalsTicket('SF-77', FACTORY_WORKSPACE, 3, '2026-11-05', 4.8, 7, 16, 2, 1),
   goalsTicket('SF-70', FACTORY_WORKSPACE, 5, '2026-10-27', 9.2, 9, 22, 3), goalsTicket('SF-71', WS, 2, '2026-10-28', 2.7, 5, 34, 2),
   goalsTicket('SF-66', FACTORY_WORKSPACE, 3, '2026-10-20', 5.4, 8, 24, 3),
-  goalsTicket('SF-60', FACTORY_WORKSPACE, 5, '2026-10-06', 10.1, 12, 28, 4), goalsTicket('SF-61', FACTORY_WORKSPACE, 2, '2026-10-07', 3.6, 6, 18, 2), goalsTicket('SF-62', WS, 3, '2026-10-08', 5.2, 10, 40, 3),
-  goalsTicket('SF-55', FACTORY_WORKSPACE, 8, '2026-09-29', 17.5, 14, 36, 5),
-  goalsTicket('SF-50', FACTORY_WORKSPACE, 3, '2026-09-22', 6.6, 11, 30, 4), goalsTicket('SF-51', WS, 1, '2026-09-23', 2.4, 8, 44, 3),
+  goalsTicket('SF-60', FACTORY_WORKSPACE, 5, '2026-10-06', 10.1, 12, 28, 4, 2), goalsTicket('SF-61', FACTORY_WORKSPACE, 2, '2026-10-07', 3.6, 6, 18, 2), goalsTicket('SF-62', WS, 3, '2026-10-08', 5.2, 10, 40, 3),
+  goalsTicket('SF-55', FACTORY_WORKSPACE, 8, '2026-09-29', 17.5, 14, 36, 5, 3),
+  goalsTicket('SF-50', FACTORY_WORKSPACE, 3, '2026-09-22', 6.6, 11, 30, 4), goalsTicket('SF-51', WS, 1, '2026-09-23', 2.4, 8, 44, 3, 3),
 ];
 
 function goalsWeek(week: string, tickets: GoalsTicket[]): GoalsWeek {
@@ -55,7 +56,8 @@ function goalsWeek(week: string, tickets: GoalsTicket[]): GoalsWeek {
     week, completed: tickets.length, pointed: tickets.length, points,
     to_merge: interval(total((ticket) => ticket.to_merge_s), points, tickets.length), to_ready: interval(total((ticket) => ticket.to_ready_s), points, tickets.length),
     claude_usd: of(total((ticket) => ticket.claude_usd.value)), claude_tokens: of(total((ticket) => ticket.claude_tokens.value)), codex_tokens: of(total((ticket) => ticket.codex_tokens.value)),
-    actions: { say: total((ticket) => ticket.actions.say), settle: 0, accept: 0, quick_fix: 0 }, actions_partial: 0, findings_at_accept: 0, findings_unknown: 0,
+    actions: { say: total((ticket) => ticket.actions.say), settle: 0, accept: 0, quick_fix: 0 },
+    actions_user: total((ticket) => ticket.actions_user), actions_chat: total((ticket) => ticket.actions_chat), actions_partial: 0, findings_at_accept: 0, findings_unknown: 0,
     question_responses: { implementer: responses, coordinator: responses }, plan_approval_count: tickets.length,
     human_mr_findings: { findings: 1, covered: tickets.length, pending: 0, gaps: 0 },
     // Bugs count for thirty days after the week.
@@ -110,7 +112,7 @@ export function goalsAnswer(workspace: string | null): GoalsPayload {
         const landed = week?.tickets ?? [];
         return {
           week: monday, factory: goalsGroup(landed.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)), product: goalsGroup(landed.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)),
-          actions: week?.actions ?? { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: 0, actions_per_task: week === undefined ? null : week.actions.say / landed.length,
+          actions: week?.actions ?? { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_user: week?.actions_user ?? 0, actions_chat: week?.actions_chat ?? 0, actions_partial: 0, actions_per_task: week === undefined ? null : week.actions.say / landed.length,
           claude_usd: week?.claude_usd ?? series(0, 0, 0), to_ready: week?.to_ready ?? interval(0, 0, 0), to_merge: week?.to_merge ?? interval(0, 0, 0),
         };
       }),

@@ -171,7 +171,7 @@ browserTest('stats page: below the tiles stand the open warnings, the charts, th
   await openStats(fx);
   const parts = await partsOf(fx.page);
   assert.deepEqual(parts.map(([name]) => name), [
-    'Stats', 'Cost at API prices$4,037in', 'Warnings 4', 'Landed tickets per week', 'Your actions per landed tic', 'Median hours from Start',
+    'Stats', 'Cost at API prices$4,037in', 'Warnings 4', 'Landed tickets per week', 'Actions per landed ticket', 'Median hours from Start',
     'All the numbers as tables', 'Proposals 3', 'Expensive and stopped ticke', 'Recurring findings 3 kinds', 'Tickets 30',
   ]);
   assert.deepEqual(await fx.page.locator('[data-chart="landed"] .gl-date').allTextContents(), ['2 Nov', '9 Nov', '16 Nov', '23 Nov', '30 Nov', '7 Dec']);

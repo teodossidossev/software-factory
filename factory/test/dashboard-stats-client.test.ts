@@ -110,13 +110,13 @@ function delivery(landed: number, day = '2026-11-07', extra: Record<string, unkn
   const at = Date.parse(`${day}T00:00:00.000Z`);
   const monday = at - ((new Date(at).getUTCDay() + 6) % 7) * DAY_MS;
   const weeks = Array.from({ length: 12 }, (_, index) => new Date(monday - index * 7 * DAY_MS).toISOString().slice(0, 10));
-  const none = { say: 0, settle: 0, accept: 0, quick_fix: 0 };
+  const none = { actions: { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_user: 0, actions_chat: 0, actions_partial: 0 };
   const answers = { answered: 0, duration: NO_SERIES, mean_s: null };
   const count = (index: number): number => (index === 0 ? landed : 1);
   return {
     generated_at: `${day}T12:06:00.000Z`, local_date: day, workspace: null, workspaces: ['app', 'web'],
     weeks: weeks.map((week, index) => ({
-      week, completed: count(index), pointed: 0, points: 0, to_merge: NO_SERIES, to_ready: NO_SERIES, claude_usd: NO_SERIES, claude_tokens: NO_SERIES, codex_tokens: NO_SERIES, actions: none, actions_partial: 0,
+      week, completed: count(index), pointed: 0, points: 0, to_merge: NO_SERIES, to_ready: NO_SERIES, claude_usd: NO_SERIES, claude_tokens: NO_SERIES, codex_tokens: NO_SERIES, ...none,
       findings_at_accept: 0, findings_unknown: 0, question_responses: { implementer: answers, coordinator: answers }, plan_approval_count: 0,
       human_mr_findings: { findings: 0, covered: 0, pending: 0, gaps: 0 }, recorded_linked_bugs: { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'unknown' }, tickets: [],
     })).filter((week) => week.completed > 0),
@@ -125,7 +125,7 @@ function delivery(landed: number, day = '2026-11-07', extra: Record<string, unkn
       last_week_by_now: { completed: 1, actions_per_task: 0, cost_per_point: null, factory_median_start_to_landed_h: 2 },
       weeks: weeks.map((week, index) => ({
         week, factory: { completed: count(index), median_start_to_ready_h: 1, median_start_to_landed_h: 2 }, product: { completed: 0, median_start_to_ready_h: null, median_start_to_landed_h: null },
-        actions: none, actions_partial: 0, actions_per_task: count(index) === 0 ? null : 0, claude_usd: NO_SERIES, to_ready: NO_SERIES, to_merge: NO_SERIES,
+        ...none, actions_per_task: count(index) === 0 ? null : 0, claude_usd: NO_SERIES, to_ready: NO_SERIES, to_merge: NO_SERIES,
       })),
     },
     coverage: { completed: landed + 11, pointed: 0, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: null, ...extra,
@@ -502,7 +502,7 @@ test('stats client: the chosen workspace is removed while Stats shows it: the ba
     const week = (delivery(1) as { weeks: Array<Record<string, unknown>> }).weeks;
     week[0]!.tickets = [{
       workspace: 'web', ticket: 'W-1', points: null, runs: 1, first_write: null, first_write_estimated: false, first_start: '2026-11-05T08:00:00.000Z', first_ready: null, landed_at: '2026-11-06T08:00:00.000Z', landing: 'merge_request', merged_at: null,
-      to_merge_s: null, to_ready_s: null, claude_usd: { value: null, known: 0, unknown: 1 }, claude_tokens: { value: null, known: 0, unknown: 1 }, codex_tokens: { value: null, known: 0, unknown: 1 }, actions: { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: false,
+      to_merge_s: null, to_ready_s: null, claude_usd: { value: null, known: 0, unknown: 1 }, claude_tokens: { value: null, known: 0, unknown: 1 }, codex_tokens: { value: null, known: 0, unknown: 1 }, actions: { say: 0, settle: 0, accept: 0, quick_fix: 0 }, actions_user: 0, actions_chat: 0, actions_partial: false,
       findings_at_accept: 0, findings_unknown: 0, question_responses: { implementer: { answered: 0, duration: { value: null, known: 0, unknown: 0 } }, coordinator: { answered: 0, duration: { value: null, known: 0, unknown: 0 } } }, plan_approval_count: 0, plan_approval_times: [],
     }];
     await answer(open, 'delivery', delivery(1, '2026-11-07', { workspace: 'web', weeks: week }));

@@ -8,6 +8,7 @@ import { readBudgetCalibration, scanBudgetRecords } from './budget-calibration-r
 import { type GoalsHumanFindings, type GoalsLinkedBugs, type TicketBugs, ticketBugs, type TicketFindings, ticketFindings, weekBugs, weekFindings } from './goals-delivery.js';
 import { type AcceptMark, GoalsRecords, type JobFacts, sameTime, type TokenRole, usdOf } from './goals-records.js';
 import { attemptsThrough, tokensOf } from './goals-usage.js';
+import type { RequestSender } from './job-events.js';
 import { type JobStore, sameMr, type TaskPoints } from './jobs.js';
 import { firstLanding, landingMergeTime } from './landings.js';
 import { dateOf, firstMonday, mondayOf } from './local-time.js';
@@ -56,6 +57,9 @@ export interface GoalsTicket {
   claude_tokens: GoalsMeasure;
   codex_tokens: GoalsMeasure;
   actions: GoalsActions;
+  // How many of the actions are the user's and the coordinator's. The log does not say of the rest.
+  actions_user: number;
+  actions_chat: number;
   // May be incomplete due to legacy records, a gap marker or an incomplete event log.
   actions_partial: boolean;
   findings_at_accept: number;
@@ -119,6 +123,8 @@ export interface GoalsWeek {
   claude_tokens: GoalsSeries;
   codex_tokens: GoalsSeries;
   actions: GoalsActions;
+  actions_user: number;
+  actions_chat: number;
   actions_partial: number;
   findings_at_accept: number;
   findings_unknown: number;
@@ -153,6 +159,8 @@ export interface GoalsOverviewWeek {
   factory: GoalsGroupWeek;
   product: GoalsGroupWeek;
   actions: GoalsActions;
+  actions_user: number;
+  actions_chat: number;
   actions_partial: number;
   // Null in a week with no landings.
   actions_per_task: number | null;
@@ -226,7 +234,7 @@ export function factsThrough(facts: JobFacts, landing: string): JobFacts {
   const upTo = (ts: string): boolean => timeMs(ts) <= timeMs(landing);
   return {
     ...facts, ready: facts.ready.filter(upTo), results: facts.results.filter((result) => upTo(result.ts)), prompts: facts.prompts.filter(upTo),
-    says: facts.says.filter(upTo), question_stops: facts.question_stops.filter((stop) => upTo(stop.ts)), linked_says: facts.linked_says.filter((say) => upTo(say.ts)), settles: facts.settles.filter((settle) => upTo(settle.ts)), quick_fixes: facts.quick_fixes.filter(upTo),
+    says: facts.says.filter(upTo), question_stops: facts.question_stops.filter((stop) => upTo(stop.ts)), linked_says: facts.linked_says.filter((say) => upTo(say.ts)), settles: facts.settles.filter((settle) => upTo(settle.ts)), quick_fixes: facts.quick_fixes.filter(upTo), acted: facts.acted.filter((record) => upTo(record.ts)),
     accept_events: facts.accept_events.filter((mark) => upTo(mark.ts)), accept_files: facts.accept_files.filter((mark) => upTo(mark.ts)),
     attempts: attemptsThrough(facts.attempts, landing), ledger_settlements: facts.ledger_settlements.filter((entry) => upTo(entry.at)), say_decisions: facts.say_decisions.filter(upTo),
   };
@@ -275,6 +283,19 @@ export function userActionsOf(facts: Pick<JobFacts, 'says' | 'settles' | 'say_de
   return { say: facts.says.length + legacySays, settle: facts.settles.length + legacySettles, legacy: legacySays + legacySettles };
 }
 
+// The commands whose sender Goals counts: each makes a message, a settled finding or an Accept.
+const SENDER_COMMANDS: readonly string[] = ['say', 'settle', 'accept'];
+
+// Split a run's messages, settled findings and Accepts by who sent them. A skipped simplification is
+// none of these commands, so its sender stays unknown. The log can name more senders than there are
+// actions, because each is recorded apart. What is over comes off the coordinator's.
+function sendersOf(acted: JobFacts['acted'], users: { say: number; settle: number }, accepts: readonly AcceptMark[]): { user: number; chat: number } {
+  const room = users.say + users.settle + accepts.filter((mark) => mark.kind !== 'simplify_skip').length;
+  const sent = (by: RequestSender): number => acted.filter((record) => record.by === by && SENDER_COMMANDS.includes(record.command)).length;
+  const user = Math.min(sent('user'), room);
+  return { user, chat: Math.min(sent('chat'), room - user) };
+}
+
 const elapsed = (value: number | null): { value: number | null; unknown: number } => ({ value, unknown: value === null ? 1 : 0 });
 // Estimated intervals include unpointed Tasks.
 const intervalSeries = (tickets: readonly GoalsTicket[], read: (ticket: GoalsTicket) => number | null): GoalsIntervalSeries => ({
@@ -301,7 +322,8 @@ function weekOf(week: string, tickets: GoalsTicket[], delivery: ReadonlyMap<Goal
     week, completed: tickets.length, pointed: pointed.length, points: pointed.reduce((total, ticket) => total + ticket.points!, 0),
     to_merge: intervalSeries(tickets, (ticket) => ticket.to_merge_s), to_ready: intervalSeries(tickets, (ticket) => ticket.to_ready_s),
     claude_usd: seriesOf(tickets, (ticket) => ticket.claude_usd), claude_tokens: seriesOf(tickets, (ticket) => ticket.claude_tokens),
-    codex_tokens: seriesOf(tickets, (ticket) => ticket.codex_tokens), actions, actions_partial: tickets.filter((ticket) => ticket.actions_partial).length,
+    codex_tokens: seriesOf(tickets, (ticket) => ticket.codex_tokens), actions,
+    actions_user: tickets.reduce((total, ticket) => total + ticket.actions_user, 0), actions_chat: tickets.reduce((total, ticket) => total + ticket.actions_chat, 0), actions_partial: tickets.filter((ticket) => ticket.actions_partial).length,
     findings_at_accept: tickets.reduce((total, ticket) => total + ticket.findings_at_accept, 0), findings_unknown: tickets.reduce((total, ticket) => total + ticket.findings_unknown, 0),
     question_responses: weekResponses(tickets), plan_approval_count: tickets.reduce((total, ticket) => total + ticket.plan_approval_count, 0),
     human_mr_findings: weekFindings(rows.map((row) => row.findings)), recorded_linked_bugs: weekBugs(rows.map((row) => row.bugs), generatedAt), tickets,
@@ -351,7 +373,7 @@ function overviewOf(now: Date, byWeek: ReadonlyMap<string, GoalsTicket[]>, week:
         week: monday,
         factory: factoryWeek(tickets),
         product: groupWeek(tickets.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)),
-        actions: all.actions, actions_partial: all.actions_partial, actions_per_task: actionsPerTask(all),
+        actions: all.actions, actions_user: all.actions_user, actions_chat: all.actions_chat, actions_partial: all.actions_partial, actions_per_task: actionsPerTask(all),
         claude_usd: all.claude_usd, to_ready: all.to_ready, to_merge: all.to_merge,
       };
     }),
@@ -479,6 +501,7 @@ export class Goals {
     const estimated = recordedWrite === null && firstWrite !== null;
     const attempts = [...jobs.flatMap((facts) => facts.attempts), ...attemptsThrough(checks.attempts, landing.ts)];
     const actions = noActions();
+    const senders = { user: 0, chat: 0 };
     let partial = false;
     let findings = 0;
     let findingsUnknown = 0;
@@ -489,6 +512,9 @@ export class Goals {
       actions.settle += users.settle;
       actions.accept += accepts.length;
       actions.quick_fix += facts.quick_fixes.length;
+      const sent = sendersOf(facts.acted, users, accepts);
+      senders.user += sent.user;
+      senders.chat += sent.chat;
       findings += accepts.reduce((total, mark) => total + (mark.findings ?? 0), 0);
       findingsUnknown += accepts.filter((mark) => mark.findings === null).length;
       partial ||= !facts.user_actions || facts.actions_gap || users.legacy > 0 || facts.events !== 'read' || facts.malformed > 0;
@@ -500,7 +526,7 @@ export class Goals {
       claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),
       claude_tokens: measure([...jobs.flatMap(claudeTokensOf), ...attempts.filter((attempt) => 'claude' in attempt).map((attempt) => tokensOf(attempt.claude))]),
       codex_tokens: measure(attempts.filter((attempt) => 'codex' in attempt).map((attempt) => tokensOf(attempt.codex))),
-      actions, actions_partial: partial, findings_at_accept: findings, findings_unknown: findingsUnknown,
+      actions, actions_user: senders.user, actions_chat: senders.chat, actions_partial: partial, findings_at_accept: findings, findings_unknown: findingsUnknown,
       question_responses: responsesOf(jobs.flatMap(implementerAnswers), coordinatorAnswers(receipts, workspace, ticket, landing.ts)),
       plan_approval_count: approvals.length, plan_approval_times: approvals,
     };

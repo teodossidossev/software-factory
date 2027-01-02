@@ -24,11 +24,13 @@ for 27 hours. The user agreed to the command below on 2027-01-02.
 - **Four things are news:**
   - a ticket has landed;
   - nobody works on a job: it is stopped, paused, waiting for a limit, a question or a review, or it has ended
-    without a landing;
+    without a landing. A job that the factory still lands by itself is not among them;
   - a plan does not go on by itself: a person has to decide something, its start failed, or its check has ended
-    and the plan revision does not take it further;
+    and neither the plan revision nor another try takes it further;
   - a ticket has no text yet and waits for the coordinator.
 - **Rather twice than never.** Where the factory cannot tell whether it has told something, it tells it again.
+  The same holds after a record that it could not read for a while. Something is told when the factory has
+  given its answer to the command. An answer that gets lost after that stands in “everything that holds now”.
 - **The chat can also ask for everything that holds now.** So can another coordinator that takes over.
 - **The command gives no order and decides nothing.** What the chat may do by itself, and what it asks the user,
   stays as it is.
